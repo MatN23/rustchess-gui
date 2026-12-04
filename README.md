@@ -1,0 +1,99 @@
+# RustChess Local
+
+A local human-vs-RustChessEngine application. The Rust chess engine is cloned into
+`backend/engine` by `./setup.sh` and built as a release UCI executable.
+
+## Requirements
+
+- Rust stable (`rustup` / `cargo`)
+- Node.js 20+
+- npm
+
+## Setup and run
+
+```bash
+./setup.sh
+```
+
+Then, in one terminal:
+
+```bash
+cd backend
+cargo run --release
+```
+
+In another terminal:
+
+```bash
+cd frontend
+npm run dev
+```
+
+Open the local URL printed by Vite (normally http://localhost:5173).
+
+The backend listens on `127.0.0.1:8787`. It launches the engine once and keeps
+the process alive between moves. Set `ENGINE_PATH` if you want to use a different
+UCI executable.
+
+## Features
+
+- Human vs engine, either color
+- Legal move handling, castling, en passant, promotions
+- Undo, restart, move list, FEN display
+- Adjustable engine move time and Hash size
+- Persistent UCI process
+- Local-only API binding
+- Difficulty levels from Beginner 100 to Expert 2400, plus Maximum (the default, unmodified engine)
+- Engine settings panel and benchmark view (see below)
+
+## Difficulty levels
+
+Pick a level in the **Difficulty** selector (Game panel). The number in a level's name is its
+*target* Elo. It is a goal, not a measurement: a level shows an estimated Elo only after it has been
+benchmarked against Stockfish (see `backend/engine/BENCHMARKING.md`), and until then it is labelled
+"Not benchmarked yet".
+
+- **Maximum** is the default and is the unmodified engine; the other levels never change it.
+- A change made before a game starts applies at once; a change made mid-game applies from the next
+  new game. The app never changes your selection on its own.
+- The evaluation bar always uses the full-strength engine, whatever level you play against.
+- **Hash memory** is the size of the engine's table for both the bot's moves and the evaluation bar,
+  and it stays at that size. A new size takes effect on the next move (the first move after a change
+  is slower while the table is reallocated; at 2048 MB that is about a second).
+- **Engine settings** shows the selected level's target Elo, estimated Elo, calibration status,
+  search limits and engine version, and the latest benchmark or calibration run, including live
+  progress while `elo_bench` is running.
+- Difficulty needs an engine build that includes the difficulty system. With an older engine the
+  selector is disabled and the app plays at full strength; a request for a level is refused rather
+  than silently played at full strength.
+
+Optional backend settings (environment variables): `ENGINE_PATH`, `BACKEND_ADDR` (default
+`127.0.0.1:8787`), `BENCHMARK_DIR` (default `backend/engine/benchmarks`) and `CALIBRATION_FILE`
+(default `<BENCHMARK_DIR>/calibration.json`, loaded if present).
+
+API additions: `POST /api/engine/move` accepts `elo` (100-2499; omitted or 2500+ = full strength) and
+`mode` (`play`, the default, or `analysis`, which is always full strength);
+`GET /api/difficulties` lists the levels with their calibration status;
+`GET /api/benchmarks/latest` returns the newest benchmark report and/or its live progress.
+
+## Tests
+
+```bash
+cd backend && cargo test --release          # API tests, against the real engine binary
+cd frontend && npm install --no-save jsdom && npm run test:gui   # needs the backend running
+```
+
+The GUI test runs the app in jsdom: it checks what the app sends and shows, not its appearance.
+
+## Notes
+
+The current engine UCI implementation returns `bestmove`, but does not emit
+standard iterative `info depth/score/nodes/nps` lines. Consequently this UI
+shows the selected search time, but does not invent live search statistics.
+The application relies on the engine's own UCI implementation for search.
+
+The engine repository is cloned from:
+https://github.com/MatN23/RustChessEngine
+
+The setup script uses the repository's actual binary name, `chess_uci`, and
+builds it with `--no-default-features` to avoid enabling optional Python bindings.
