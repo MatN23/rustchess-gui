@@ -1,0 +1,298 @@
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-04 00:02:00.219303229 +0000
++++ b/README.md	2026-12-04 00:02:00.220089740 +0000
+@@ -57,6 +57,9 @@
+ - A change made before a game starts applies at once; a change made mid-game applies from the next
+   new game. The app never changes your selection on its own.
+ - The evaluation bar always uses the full-strength engine, whatever level you play against.
++- **Hash memory** is the size of the engine's table for both the bot's moves and the evaluation bar,
++  and it stays at that size. A new size takes effect on the next move (the first move after a change
++  is slower while the table is reallocated; at 2048 MB that is about a second).
+ - **Engine settings** shows the selected level's target Elo, estimated Elo, calibration status,
+   search limits and engine version, and the latest benchmark or calibration run, including live
+   progress while `elo_bench` is running.
+diff -ruN a/backend/engine/src/search.rs b/backend/engine/src/search.rs
+--- a/backend/engine/src/search.rs	2026-12-04 00:02:00.202220241 +0000
++++ b/backend/engine/src/search.rs	2026-12-04 00:02:00.203003333 +0000
+@@ -1926,8 +1926,11 @@
+     }
+ 
+     fn clear(&mut self) {
+-        for slot in self.table.iter() {
+-            slot.store(0, Ordering::Relaxed);
++        // `&mut self` means no search is running, so the slots can be zeroed without atomics.
++        // This compiles to a bulk memset, several times faster than per-slot atomic stores on
++        // large tables (a 2 GB table is cleared on every new game).
++        for slot in self.table.iter_mut() {
++            *slot.get_mut() = 0;
+         }
+         self.current_age.store(0, Ordering::Relaxed);
+     }
+@@ -2620,6 +2623,24 @@
+     }
+ 
+     #[test]
++    fn clear_empties_the_whole_table_and_resets_the_age() {
++        let mut tt = TranspositionTable::new(1);
++        let slots = tt.size as u64;
++        for key in 1..=2000u64 {
++            tt.store(key.wrapping_mul(0x9E37_79B9_7F4A_7C15), 5, 40, TT_EXACT, None);
++        }
++        tt.increment_age();
++        assert!(tt.table.iter().any(|w| w.load(Ordering::Relaxed) != 0), "fixture must store something");
++        tt.clear();
++        assert!(tt.table.iter().all(|w| w.load(Ordering::Relaxed) == 0), "every word must be zero");
++        assert_eq!(tt.current_age.load(Ordering::Relaxed), 0);
++        assert_eq!(tt.table.len() as u64, slots * 2, "clearing must not change the size");
++        for key in 1..=2000u64 {
++            assert!(tt.probe(key.wrapping_mul(0x9E37_79B9_7F4A_7C15)).is_none());
++        }
++    }
++
++    #[test]
+     fn tt_age_wraps_from_63_to_0_and_stale_entries_are_replaced() {
+         let tt = TranspositionTable::new(1);
+         tt.current_age.store(63, Ordering::Relaxed);
+diff -ruN a/backend/src/main.rs b/backend/src/main.rs
+--- a/backend/src/main.rs	2026-12-04 00:02:00.205746373 +0000
++++ b/backend/src/main.rs	2026-12-04 00:02:00.206474650 +0000
+@@ -29,6 +29,8 @@
+     id_name: String,
+     /// Whether the engine advertises `UCI_LimitStrength` (difficulty levels).
+     supports_difficulty: bool,
++    /// The Hash size (MB) currently set in the engine, so it is only re-sent when it changes.
++    hash_mb: Option<u32>,
+ }
+ 
+ /// Lowest and highest Elo a request may ask for. 2500 and above means full strength.
+@@ -56,6 +58,7 @@
+             output: BufReader::new(stdout),
+             id_name: String::new(),
+             supports_difficulty: false,
++            hash_mb: None,
+         };
+ 
+         process.send("uci").await?;
+@@ -138,12 +141,17 @@
+     ///
+     /// The engine process is shared by play and analysis requests, so the strength option is
+     /// written before every search: a weakened game can never leak into the next analysis.
++    ///
++    /// `clear_hash` empties the transposition table first (`ucinewgame`). The bot's own moves
++    /// always start from an empty table, as before; evaluation-bar analysis only does so when a
++    /// new game has started, so it no longer wipes the table every few hundred milliseconds.
+     async fn best_move(
+         &mut self,
+         fen: &str,
+         movetime_ms: u64,
+         hash_mb: u32,
+         elo: Option<u32>,
++        clear_hash: bool,
+     ) -> Result<SearchResponse> {
+         if self.supports_difficulty {
+             match elo {
+@@ -159,12 +167,18 @@
+             ));
+         }
+ 
+-        self.send(&format!(
+-            "setoption name Hash value {}",
+-            hash_mb.clamp(16, 4096)
+-        )).await?;
++        // Resizing reallocates (and empties) the table, so it is only done when the requested size
++        // really changes. Play and analysis requests use the same size, so the table keeps the
++        // size chosen in the GUI.
++        let hash_mb = hash_mb.clamp(16, 4096);
++        if self.hash_mb != Some(hash_mb) {
++            self.send(&format!("setoption name Hash value {hash_mb}")).await?;
++            self.hash_mb = Some(hash_mb);
++        }
+ 
+-        self.send("ucinewgame").await?;
++        if clear_hash {
++            self.send("ucinewgame").await?;
++        }
+         self.send(&format!("position fen {}", fen)).await?;
+         self.send(&format!(
+             "go movetime {}",
+@@ -263,6 +277,10 @@
+     /// strength). Defaults to `play`.
+     #[serde(default)]
+     mode: Option<String>,
++    /// Set by the GUI on the first request of a new game. Analysis requests only clear the
++    /// engine's hash table when this is set; the bot's own moves (`play`) always do.
++    #[serde(default)]
++    new_game: Option<bool>,
+ }
+ 
+ fn default_movetime() -> u64 { 1000 }
+@@ -412,6 +430,7 @@
+             request.movetime_ms,
+             request.hash_mb,
+             elo,
++            mode == "play" || request.new_game.unwrap_or(false),
+         )
+         .await
+         .map_err(|e| (
+diff -ruN a/backend/tests/api.rs b/backend/tests/api.rs
+--- a/backend/tests/api.rs	2026-12-04 00:02:00.209160960 +0000
++++ b/backend/tests/api.rs	2026-12-04 00:02:00.209853202 +0000
+@@ -292,3 +292,49 @@
+     assert_eq!(v["levels"][24]["status"], "FullStrength");
+     let _ = std::fs::remove_dir_all(&dir);
+ }
++
++/// Resident memory of the backend's engine process in MB (Linux only; `None` elsewhere).
++fn engine_rss_mb(server: &Server) -> Option<f64> {
++    if !cfg!(target_os = "linux") {
++        return None;
++    }
++    let out = Command::new("pgrep").args(["-P", &server.child.id().to_string()]).output().ok()?;
++    let pid: u32 = String::from_utf8_lossy(&out.stdout).split_whitespace().next()?.parse().ok()?;
++    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
++    let kb: f64 = status.lines().find(|l| l.starts_with("VmRSS"))?.split_whitespace().nth(1)?.parse().ok()?;
++    Some(kb / 1024.0)
++}
++
++#[test]
++fn the_selected_hash_size_is_used_and_analysis_does_not_shrink_it() {
++    let engine = need_engine!();
++    let server = start_server(&engine, &[]);
++    if engine_rss_mb(&server).is_none() {
++        eprintln!("SKIPPED: engine memory can only be read on Linux");
++        return;
++    }
++
++    let body = |hash: u32, mode: &str, new_game: bool| {
++        format!(r#"{{"fen":"{MIDDLEGAME}","movetime_ms":100,"hash_mb":{hash},"mode":"{mode}","new_game":{new_game}}}"#)
++    };
++    let post = |b: String| http(&server.addr, "POST", "/api/engine/move", Some(&b)).0;
++
++    // The bot's move at 256 MB: the engine's table is that size.
++    assert_eq!(post(body(256, "play", false)), 200);
++    let after_play = engine_rss_mb(&server).unwrap();
++    assert!(after_play >= 250.0, "256 MB table expected, process holds {after_play:.0} MB");
++
++    // The evaluation bar, at the same size, must not shrink or reallocate it.
++    for _ in 0..3 {
++        assert_eq!(post(body(256, "analysis", false)), 200);
++    }
++    let after_analysis = engine_rss_mb(&server).unwrap();
++    assert!(after_analysis >= 250.0, "analysis shrank the table to {after_analysis:.0} MB");
++
++    // Choosing a different size takes effect on the next request.
++    assert_eq!(post(body(512, "play", false)), 200);
++    let after_resize = engine_rss_mb(&server).unwrap();
++    assert!(after_resize >= 500.0, "512 MB table expected, process holds {after_resize:.0} MB");
++    assert_eq!(post(body(64, "play", false)), 200);
++    assert!(engine_rss_mb(&server).unwrap() < 200.0, "shrinking to 64 MB must release the old table");
++}
+diff -ruN a/frontend/src/main.ts b/frontend/src/main.ts
+--- a/frontend/src/main.ts	2026-12-04 00:02:00.212573423 +0000
++++ b/frontend/src/main.ts	2026-12-04 00:02:00.213325634 +0000
+@@ -156,7 +156,14 @@
+ let busy = false;
+ let lastMove: [Square, Square] | undefined;
+ let analysisGeneration = 0;
+-const STOCKFISH_EVAL_HASH_MB = 128;
++// The engine process serves both the bot's moves and the evaluation bar, so both must use the
++// Hash size chosen in the settings; a different size would make the engine reallocate (and empty)
++// its table on every request.
++//
++// `gameNumber` counts games. The engine is told once per game (`new_game`) to start with an empty
++// table; `engineGame` is the last game it has acknowledged.
++let gameNumber = 0;
++let engineGame = -1;
+ 
+ function selectedHashMb(): number {
+   const raw = Number(($("hash") as HTMLSelectElement).value);
+@@ -765,6 +772,8 @@
+   const analyze = async () => {
+     if (generation !== analysisGeneration || game.fen() !== positionFen) return;
+ 
++    const sentGame = gameNumber;
++
+     try {
+       const response = await fetch("http://127.0.0.1:8787/api/engine/move", {
+         method: "POST",
+@@ -772,13 +781,15 @@
+         body: JSON.stringify({
+           fen: positionFen,
+           movetime_ms: 250,
+-          hash_mb: STOCKFISH_EVAL_HASH_MB,
++          hash_mb: selectedHashMb(),
+           // The evaluation bar always uses the full-strength engine.
+-          mode: "analysis"
++          mode: "analysis",
++          new_game: engineGame !== sentGame
+         })
+       });
+ 
+       if (response.ok) {
++        engineGame = sentGame;
+         const result = await response.json() as { raw: string[] };
+         if (generation === analysisGeneration && game.fen() === positionFen) {
+           updateEvaluation(result.raw, positionFen);
+@@ -813,6 +824,7 @@
+   );
+ 
+   const hash = selectedHashMb();
++  const sentGame = gameNumber;
+ 
+   try {
+     const response = await fetch(
+@@ -837,6 +849,9 @@
+       throw new Error(await response.text());
+     }
+ 
++    // The bot's own moves always start from an empty table, so the engine is now in sync.
++    engineGame = sentGame;
++
+     const result = await response.json() as {
+       bestmove: string | null;
+       raw: string[];
+@@ -878,6 +893,7 @@
+ function startGame() {
+   // The selected difficulty applies to every new game.
+   applySelectedLevel();
++  gameNumber++;
+ 
+   game.reset();
+ 
+diff -ruN a/frontend/tests/gui_integration.cjs b/frontend/tests/gui_integration.cjs
+--- a/frontend/tests/gui_integration.cjs	2026-12-04 00:02:00.216036769 +0000
++++ b/frontend/tests/gui_integration.cjs	2026-12-04 00:02:00.216741888 +0000
+@@ -69,7 +69,9 @@
+   check("applied at once (no moves yet)", !$("difficulty-note").textContent.includes("next game"));
+   check("opponent label shows Beginner 800", $("opponent-label").textContent.endsWith("· Beginner 800"), $("opponent-label").textContent);
+ 
+-  // --- play as Black: the engine moves first, at the selected level ---
++  // --- choose a non-default Hash size, then play as Black: the engine moves first ---
++  $("hash").value = "256";
++  $("hash").dispatchEvent(new window.Event("change"));
+   requests.length = 0;
+   const side = $("side");
+   side.value = "black";
+@@ -80,6 +82,12 @@
+   check("play request is mode=play", !!play);
+   await until(() => requests.some(r => r.body.mode === "analysis"), "analysis request");
+   const analysis = requests.filter(r => r.body.mode === "analysis");
++  await until(() => requests.filter(r => r.body.mode === "analysis").length >= 3, "three analysis requests");
++  const sent = requests.filter(r => r.body.mode);
++  check("play AND eval-bar requests use the selected Hash size", sent.length >= 4 && sent.every(r => r.body.hash_mb === 256), JSON.stringify(sent.map(r => r.body.hash_mb)));
++  const firstAnalyses = requests.filter(r => r.body.mode === "analysis");
++  check("the first request of a new game tells the engine to start fresh", firstAnalyses[0].body.new_game === true, JSON.stringify(firstAnalyses[0].body));
++  check("later eval-bar requests do not clear the engine's table", firstAnalyses.slice(1).every(r => r.body.new_game === false), JSON.stringify(firstAnalyses.map(r => r.body.new_game)));
+   check("eval-bar requests are analysis and carry no Elo", analysis.length > 0 && analysis.every(r => r.body.elo === undefined), JSON.stringify(analysis[0] && analysis[0].body));
+ 
+   // --- engine settings dialog ---
+@@ -113,6 +121,9 @@
+   $("new").click();
+   check("new game applies the pending level", await until(() => $("opponent-label").textContent.endsWith("· Maximum"), "label"), $("opponent-label").textContent);
+   check("engine moves first again", await until(() => requests.some(r => r.body.mode === "play"), "play request"));
++  await until(() => requests.some(r => r.body.mode === "analysis"), "analysis after new game");
++  const afterNew = requests.filter(r => r.body.mode === "analysis")[0];
++  check("a second game starts the engine fresh again", afterNew && afterNew.body.new_game === true, JSON.stringify(afterNew && afterNew.body));
+   const play2 = requests.find(r => r.body.mode === "play");
+   check("Maximum sends no Elo (unmodified engine)", play2 && play2.body.elo === undefined, JSON.stringify(play2 && play2.body));
+ 
