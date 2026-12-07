@@ -338,3 +338,36 @@ fn the_selected_hash_size_is_used_and_analysis_does_not_shrink_it() {
     assert_eq!(post(body(64, "play", false)), 200);
     assert!(engine_rss_mb(&server).unwrap() < 200.0, "shrinking to 64 MB must release the old table");
 }
+
+#[test]
+fn the_bot_uses_the_opening_book_but_the_eval_bar_always_searches() {
+    let engine = need_engine!();
+    let server = start_server(&engine, &[]);
+    let start = r#","movetime_ms":100"#;
+    let body = |mode: &str| format!(r#"{{"fen":"{START}"{start},"hash_mb":16,"mode":"{mode}"}}"#);
+    let post = |mode: &str| json(&http(&server.addr, "POST", "/api/engine/move", Some(&body(mode))).1);
+
+    let has = |v: &serde_json::Value, text: &str| v["raw"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains(text));
+    // Play: a book move, no search (hybrid book, specialised repertoire first).
+    let play = post("play");
+    assert!(has(&play, "info string book"), "{play}");
+    assert!(play["bestmove"].is_string());
+    // Analysis: a real search score even in the opening.
+    let analysis = post("analysis");
+    assert!(!has(&analysis, "info string book") && !has(&analysis, "Opening book hit"), "{analysis}");
+    assert!(has(&analysis, "score cp") || has(&analysis, "score mate"), "{analysis}");
+    // And the book is back for the next play request (the mode is switched per request).
+    assert!(has(&post("play"), "info string book"));
+}
+
+#[test]
+fn book_mode_can_be_chosen_for_the_bots_moves() {
+    let engine = need_engine!();
+    let off = start_server(&engine, &[("BOOK_MODE", "off")]);
+    let body = format!(r#"{{"fen":"{START}","movetime_ms":100,"hash_mb":16,"mode":"play"}}"#);
+    let v = json(&http(&off.addr, "POST", "/api/engine/move", Some(&body)).1);
+    assert!(!v["raw"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("ook")), "{v}");
+    let legacy = start_server(&engine, &[("BOOK_MODE", "legacy")]);
+    let v = json(&http(&legacy.addr, "POST", "/api/engine/move", Some(&body)).1);
+    assert!(v["raw"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("Opening book hit")), "{v}");
+}

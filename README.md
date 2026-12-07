@@ -63,11 +63,15 @@ benchmarked against Stockfish (see `backend/engine/BENCHMARKING.md`), and until 
 - **Engine settings** shows the selected level's target Elo, estimated Elo, calibration status,
   search limits and engine version, and the latest benchmark or calibration run, including live
   progress while `elo_bench` is running.
+- **Opening book.** The bot's moves use the engine's hybrid opening book: four specialised repertoires (Ruy Lopez,
+  Catalan, Sicilian Najdorf, Nimzo-Indian), then the original general book, then the normal search. The evaluation bar
+  never uses a book. Set the `BOOK_MODE` environment variable to `hybrid` (default), `legacy` (the original book
+  behaviour) or `off`. See `backend/engine/BOOK.md` for the settings and for exactly what data is and is not verified.
 - Difficulty needs an engine build that includes the difficulty system. With an older engine the
   selector is disabled and the app plays at full strength; a request for a level is refused rather
   than silently played at full strength.
 
-Optional backend settings (environment variables): `ENGINE_PATH`, `BACKEND_ADDR` (default
+Optional backend settings (environment variables): `ENGINE_PATH`, `BOOK_MODE`, `BACKEND_ADDR` (default
 `127.0.0.1:8787`), `BENCHMARK_DIR` (default `backend/engine/benchmarks`) and `CALIBRATION_FILE`
 (default `<BENCHMARK_DIR>/calibration.json`, loaded if present).
 

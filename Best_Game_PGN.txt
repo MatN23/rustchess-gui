@@ -1,0 +1,37 @@
+[Event "Play vs Coach"]
+[Site "Chess.com"]
+[Date "2026.12.06"]
+[Round "-"]
+[White "Rust-CHess-Bot"]
+[Black "Coach-Mittens"]
+[Result "1-0"]
+[CurrentPosition "7r/k7/Q7/6p1/PN2K3/2p3BP/1r3PP1/8 b - - 0 54"]
+[Timezone "UTC"]
+[ECO "B29"]
+[ECOUrl "https://www.chess.com/openings/Sicilian-Defense-Nimzowitsch-Advance-Exchange-Variation-5.dxc3-Nc6-6.Bc4"]
+[UTCDate "2026.12.06"]
+[UTCTime "01:14:49"]
+[WhiteElo "2600?"]
+[BlackElo "2800"]
+[TimeControl "?"]
+[Termination "Kliroth won by checkmate"]
+[StartTime "01:14:49"]
+[EndDate "2026.12.06"]
+[EndTime "01:25:22"]
+[Link "https://www.chess.com/analysis/game/coach/414844726/analysis?move=47"]
+[WhiteUrl "https://images.chesscomfiles.com/uploads/v1/user/640274260.5936655f.50x50o.205d5f03c1c7.png"]
+[WhiteCountry "2"]
+[WhiteTitle ""]
+[BlackUrl "https://images.chesscomfiles.com/uploads/v1/user/493103157.44e0e373.50x50o.325cae4c9d67.png"]
+[BlackCountry "225"]
+[BlackTitle ""]
+
+1. e4 c5 2. Nf3 Nf6 3. e5 Nd5 4. Nc3 Nxc3 5. dxc3 Nc6 6. Bc4 e6 7. Bf4 Be7 8.
+Qe2 a6 9. Bd3 g5 10. Bg3 h5 11. h3 b5 12. O-O-O c4 13. Be4 Bb7 14. Nd2 Qc7 15.
+Kb1 O-O-O 16. a4 Qa5 17. Bf3 Qxa4 18. Bxh5 Na5 19. Bf3 Bxf3 20. Qxf3 Nc6 21.
+Qxf7 Rdf8 22. Qg6 Rf5 23. Ne4 b4 24. Rxd7 Kxd7 25. Rd1+ Kc7 26. Qxe6 Rff8 27. b3
+cxb3 28. Rd7+ Kb6 29. cxb3 Rh6 30. Rb7+ Kxb7 31. Qd7+ Ka8 32. bxa4 Rd8 33. Qc7
+Rb8 34. Nd6 bxc3+ 35. Kc1 Nb4 36. Qxe7 Na2+ 37. Kc2 Rhh8 38. Kd3 Rb2 39. Nc4
+Nb4+ 40. Ke4 Nc6 41. Qd7 Nd8 42. Qd6 Kb7 43. e6 Nxe6 44. Na5+ Ka7 45. Qd7+ Nc7
+46. Qxc7+ Ka8 47. Qc6+ Ka7 48. Qc5+ Ka8 49. Qd5+ Ka7 50. Nc6+ Ka8 51. Nb4+ Ka7
+52. Qc5+ Ka8 53. Qc6+ Ka7 54. Qxa6# 1-0

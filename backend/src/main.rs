@@ -31,6 +31,12 @@ struct UciProcess {
     supports_difficulty: bool,
     /// The Hash size (MB) currently set in the engine, so it is only re-sent when it changes.
     hash_mb: Option<u32>,
+    /// Whether the engine has the hybrid opening book (`BookMode` option).
+    supports_book: bool,
+    /// The `BookMode` currently set in the engine, so it is only re-sent when it changes.
+    book_mode: Option<&'static str>,
+    /// The opening-book mode for the bot's own moves (`BOOK_MODE`: hybrid, legacy or off).
+    play_book_mode: &'static str,
 }
 
 /// Lowest and highest Elo a request may ask for. 2500 and above means full strength.
@@ -59,6 +65,13 @@ impl UciProcess {
             id_name: String::new(),
             supports_difficulty: false,
             hash_mb: None,
+            supports_book: false,
+            book_mode: None,
+            play_book_mode: match env::var("BOOK_MODE").ok().as_deref() {
+                Some("legacy") => "legacy",
+                Some("off") => "off",
+                _ => "hybrid",
+            },
         };
 
         process.send("uci").await?;
@@ -69,6 +82,9 @@ impl UciProcess {
             }
             if line.starts_with("option name UCI_LimitStrength ") {
                 process.supports_difficulty = true;
+            }
+            if line.starts_with("option name BookMode ") {
+                process.supports_book = true;
             }
         }
         process.send("isready").await?;
@@ -152,7 +168,18 @@ impl UciProcess {
         hash_mb: u32,
         elo: Option<u32>,
         clear_hash: bool,
+        analysis: bool,
     ) -> Result<SearchResponse> {
+        // The evaluation bar must always get a real search score, so analysis never uses an
+        // opening book; the bot's own moves use the configured book mode (hybrid by default).
+        if self.supports_book {
+            let wanted = if analysis { "off" } else { self.play_book_mode };
+            if self.book_mode != Some(wanted) {
+                self.send(&format!("setoption name BookMode value {wanted}")).await?;
+                self.book_mode = Some(wanted);
+            }
+        }
+
         if self.supports_difficulty {
             match elo {
                 Some(elo) => {
@@ -431,6 +458,7 @@ async fn engine_move(
             request.hash_mb,
             elo,
             mode == "play" || request.new_game.unwrap_or(false),
+            mode == "analysis",
         )
         .await
         .map_err(|e| (
