@@ -773,6 +773,7 @@ function scheduleContinuousAnalysis() {
     if (generation !== analysisGeneration || game.fen() !== positionFen) return;
 
     const sentGame = gameNumber;
+    const ponderOwnPosition = requestedElo() === undefined && game.turn() === humanColor[0];
 
     try {
       const response = await fetch("http://127.0.0.1:8787/api/engine/move", {
@@ -784,7 +785,11 @@ function scheduleContinuousAnalysis() {
           hash_mb: selectedHashMb(),
           // The evaluation bar always uses the full-strength engine.
           mode: "analysis",
-          new_game: engineGame !== sentGame
+          new_game: engineGame !== sentGame,
+          // While the human is thinking and the bot is at full strength, the engine ponders
+          // this position with no time limit; the bot's next search then starts from what it
+          // found. Reduced levels keep the fixed-time analysis (their play is calibrated).
+          ponder: ponderOwnPosition
         })
       });
 
@@ -840,7 +845,9 @@ async function engineTurn() {
           hash_mb: hash,
           mode: "play",
           // Omitted (undefined) for Maximum, which is the unmodified engine.
-          elo: requestedElo()
+          elo: requestedElo(),
+          // Maximum keeps the engine's table for the whole game; this empties it once per game.
+          new_game: engineGame !== sentGame
         })
       }
     );
@@ -849,7 +856,7 @@ async function engineTurn() {
       throw new Error(await response.text());
     }
 
-    // The bot's own moves always start from an empty table, so the engine is now in sync.
+    // The engine has now started this game (a new game empties its table), so it is in sync.
     engineGame = sentGame;
 
     const result = await response.json() as {

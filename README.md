@@ -57,6 +57,12 @@ benchmarked against Stockfish (see `backend/engine/BENCHMARKING.md`), and until 
 - A change made before a game starts applies at once; a change made mid-game applies from the next
   new game. The app never changes your selection on its own.
 - The evaluation bar always uses the full-strength engine, whatever level you play against.
+- **Pondering (Maximum only).** While you are thinking, the engine searches the position on the board with
+  no time limit (the evaluation bar shows that search's latest score). When you move, it stops and the bot's
+  search starts from the table that search filled. At Maximum the table is kept for the whole game and emptied
+  when a new game starts; reduced levels still start every move from an empty table and never ponder. A ponder
+  nobody has asked about for 5 seconds (tab closed, game over) is stopped. `POST /api/engine/move` accepts
+  `ponder: true` with `mode: analysis` for this.
 - **Hash memory** is the size of the engine's table for both the bot's moves and the evaluation bar,
   and it stays at that size. A new size takes effect on the next move (the first move after a change
   is slower while the table is reallocated; at 2048 MB that is about a second).

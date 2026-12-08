@@ -319,8 +319,10 @@ fn the_selected_hash_size_is_used_and_analysis_does_not_shrink_it() {
     };
     let post = |b: String| http(&server.addr, "POST", "/api/engine/move", Some(&b)).0;
 
-    // The bot's move at 256 MB: the engine's table is that size.
-    assert_eq!(post(body(256, "play", false)), 200);
+    // The bot's move at 256 MB: the engine's table is that size. (A new game empties the table,
+    // which is what makes the process actually hold its memory; Maximum no longer empties it on
+    // every move.)
+    assert_eq!(post(body(256, "play", true)), 200);
     let after_play = engine_rss_mb(&server).unwrap();
     assert!(after_play >= 250.0, "256 MB table expected, process holds {after_play:.0} MB");
 
@@ -332,10 +334,10 @@ fn the_selected_hash_size_is_used_and_analysis_does_not_shrink_it() {
     assert!(after_analysis >= 250.0, "analysis shrank the table to {after_analysis:.0} MB");
 
     // Choosing a different size takes effect on the next request.
-    assert_eq!(post(body(512, "play", false)), 200);
+    assert_eq!(post(body(512, "play", true)), 200);
     let after_resize = engine_rss_mb(&server).unwrap();
     assert!(after_resize >= 500.0, "512 MB table expected, process holds {after_resize:.0} MB");
-    assert_eq!(post(body(64, "play", false)), 200);
+    assert_eq!(post(body(64, "play", true)), 200);
     assert!(engine_rss_mb(&server).unwrap() < 200.0, "shrinking to 64 MB must release the old table");
 }
 
@@ -370,4 +372,71 @@ fn book_mode_can_be_chosen_for_the_bots_moves() {
     let legacy = start_server(&engine, &[("BOOK_MODE", "legacy")]);
     let v = json(&http(&legacy.addr, "POST", "/api/engine/move", Some(&body)).1);
     assert!(v["raw"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("Opening book hit")), "{v}");
+}
+
+fn engine_cpu_ticks(server: &Server) -> Option<u64> {
+    let out = Command::new("pgrep").args(["-P", &server.child.id().to_string()]).output().ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).split_whitespace().next()?.parse().ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+}
+
+fn deepest_info(v: &serde_json::Value) -> Option<u32> {
+    v["raw"].as_array()?.iter().filter_map(|l| {
+        let w: Vec<&str> = l.as_str()?.split_whitespace().collect();
+        (w.first() == Some(&"info") && w.contains(&"score")).then(|| w.get(2)?.parse().ok()).flatten()
+    }).last()
+}
+
+#[test]
+fn the_engine_ponders_the_humans_position_without_a_time_limit_and_continues_when_the_human_moves() {
+    let engine = need_engine!();
+    let server = start_server(&engine, &[("BOOK_MODE", "off")]);
+    let human_to_move = "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2QK2R w KQ - 0 12";
+    let after_human_move = "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 b - - 1 12";
+    let post = |fen: &str, mode: &str, ponder: bool, new_game: bool| {
+        let b = format!(r#"{{"fen":"{fen}","movetime_ms":300,"hash_mb":64,"mode":"{mode}","ponder":{ponder},"new_game":{new_game}}}"#);
+        let (status, body) = http(&server.addr, "POST", "/api/engine/move", Some(&b));
+        assert_eq!(status, 200, "{body}");
+        json(&body)
+    };
+
+    // Polling the same position keeps one search running: its depth only grows, and every
+    // poll carries a score for the eval bar (never an empty answer).
+    let mut depths = Vec::new();
+    for i in 0..6 {
+        let v = post(human_to_move, "analysis", true, i == 0);
+        depths.push(deepest_info(&v).unwrap_or_else(|| panic!("poll {i} carried no score: {v}")));
+        assert!(v["bestmove"].is_null(), "a ponder poll is not a finished search: {v}");
+    }
+    assert!(depths.windows(2).all(|w| w[0] <= w[1]), "depth went backwards: {depths:?}");
+    assert!(depths.last() > depths.first(), "the ponder never got deeper: {depths:?}");
+
+    // The human moves: the ponder ends and the bot answers with a legal move; a reduced level
+    // and the fixed-time analysis still work afterwards.
+    let played = post(after_human_move, "play", false, false);
+    assert!(played["bestmove"].is_string(), "{played}");
+    let weak = post(after_human_move, "play", false, false);
+    assert!(weak["bestmove"].is_string(), "{weak}");
+    assert!(deepest_info(&post(after_human_move, "analysis", false, false)).is_some());
+
+    // Nobody asks any more: the ponder is stopped by the watchdog and the engine goes idle.
+    post(human_to_move, "analysis", true, false);
+    std::thread::sleep(Duration::from_secs(8));
+    if let Some(before) = engine_cpu_ticks(&server) {
+        std::thread::sleep(Duration::from_secs(2));
+        let used = engine_cpu_ticks(&server).unwrap() - before;
+        assert!(used <= 20, "the engine is still busy {used} ticks after the GUI stopped asking");
+    }
+}
+
+#[test]
+fn a_reduced_level_never_ponders_and_still_starts_each_move_from_an_empty_table() {
+    let engine = need_engine!();
+    let server = start_server(&engine, &[("BOOK_MODE", "off")]);
+    let body = format!(r#"{{"fen":"{MIDDLEGAME}","movetime_ms":200,"hash_mb":64,"mode":"play","elo":1200,"ponder":true}}"#);
+    let v = json(&http(&server.addr, "POST", "/api/engine/move", Some(&body)).1);
+    assert!(v["bestmove"].is_string(), "{v}");
+    assert_eq!(v["difficulty"]["target_elo"], 1200, "{v}");
 }

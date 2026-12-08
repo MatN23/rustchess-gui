@@ -11,13 +11,13 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::Mutex,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tower_http::cors::CorsLayer;
 
@@ -37,7 +37,28 @@ struct UciProcess {
     book_mode: Option<&'static str>,
     /// The opening-book mode for the bot's own moves (`BOOK_MODE`: hybrid, legacy or off).
     play_book_mode: &'static str,
+    /// Bytes of an engine line that has been read but is not complete yet. A read that is
+    /// abandoned by a timeout leaves its partial line here, and the next read continues it.
+    partial: String,
+    /// The position the engine is pondering right now (a `go infinite` is running), if any.
+    ponder: Option<PonderState>,
 }
+
+/// The engine is thinking about the position on the board while the human is to move. It has
+/// no time limit: it runs until the human has moved (or nobody is asking any more).
+struct PonderState {
+    fen: String,
+    /// The engine's latest scored `info` line for that position, so every poll can show it.
+    last_info: Option<String>,
+    /// When the GUI last asked about this position; an idle ponder is stopped.
+    last_request: Instant,
+}
+
+/// How long one poll of a running ponder waits for fresh `info` lines before it answers.
+const PONDER_POLL: Duration = Duration::from_millis(250);
+/// A ponder nobody has asked about for this long is stopped (the browser tab was closed, the
+/// game ended, ...), so the engine never keeps a core busy for nothing.
+const PONDER_IDLE_STOP: Duration = Duration::from_secs(5);
 
 /// Lowest and highest Elo a request may ask for. 2500 and above means full strength.
 const MIN_ELO: u32 = 100;
@@ -72,6 +93,8 @@ impl UciProcess {
                 Some("off") => "off",
                 _ => "hybrid",
             },
+            partial: String::new(),
+            ponder: None,
         };
 
         process.send("uci").await?;
@@ -100,37 +123,36 @@ impl UciProcess {
         Ok(())
     }
 
+    /// Reads one engine line, waiting at most `limit`. `Ok(None)` means nothing complete arrived
+    /// in time; bytes of a half-read line are kept for the next call.
+    async fn read_line_timeout(&mut self, limit: Duration) -> Result<Option<String>> {
+        match timeout(limit, self.output.read_line(&mut self.partial)).await {
+            Err(_) => Ok(None),
+            Ok(Err(e)) => Err(e.into()),
+            Ok(Ok(0)) => Err(anyhow!("Engine closed its output")),
+            Ok(Ok(_)) => Ok(Some(std::mem::take(&mut self.partial).trim().to_string())),
+        }
+    }
+
     async fn read_until(
         &mut self,
         marker: &str,
         limit: Duration,
     ) -> Result<Vec<String>> {
         let mut lines = Vec::new();
+        let deadline = Instant::now() + limit;
 
-        timeout(limit, async {
-            loop {
-                let mut line = String::new();
-                let count = self.output.read_line(&mut line).await?;
-
-                if count == 0 {
-                    return Err(anyhow!("Engine closed its output"));
-                }
-
-                let clean = line.trim().to_string();
-                let matched =
-                    clean == marker || clean.starts_with(&format!("{marker} "));
-
-                lines.push(clean);
-
-                if matched {
-                    return Ok(());
-                }
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(clean) = self.read_line_timeout(remaining).await? else {
+                return Err(anyhow!("Timed out waiting for engine response"));
+            };
+            let matched = clean == marker || clean.starts_with(&format!("{marker} "));
+            lines.push(clean);
+            if matched {
+                return Ok(lines);
             }
-        })
-        .await
-        .map_err(|_| anyhow!("Timed out waiting for engine response"))??;
-
-        Ok(lines)
+        }
     }
 
     /// Loads a saved calibration table into the engine so level statuses can be reported.
@@ -153,23 +175,15 @@ impl UciProcess {
         Ok(serde_json::from_str(json)?)
     }
 
-    /// Searches the position. `elo` selects a reduced-strength level; `None` is full strength.
-    ///
-    /// The engine process is shared by play and analysis requests, so the strength option is
-    /// written before every search: a weakened game can never leak into the next analysis.
-    ///
-    /// `clear_hash` empties the transposition table first (`ucinewgame`). The bot's own moves
-    /// always start from an empty table, as before; evaluation-bar analysis only does so when a
-    /// new game has started, so it no longer wipes the table every few hundred milliseconds.
-    async fn best_move(
+    /// Writes the options a search needs (opening book, strength, Hash size) and, when asked,
+    /// starts a new game (`ucinewgame` empties the table). The engine must not be searching.
+    async fn configure(
         &mut self,
-        fen: &str,
-        movetime_ms: u64,
         hash_mb: u32,
         elo: Option<u32>,
         clear_hash: bool,
         analysis: bool,
-    ) -> Result<SearchResponse> {
+    ) -> Result<()> {
         // The evaluation bar must always get a real search score, so analysis never uses an
         // opening book; the bot's own moves use the configured book mode (hybrid by default).
         if self.supports_book {
@@ -206,6 +220,98 @@ impl UciProcess {
         if clear_hash {
             self.send("ucinewgame").await?;
         }
+        Ok(())
+    }
+
+    /// Stops the running ponder (if any) and discards its output, including its `bestmove`.
+    /// Whatever it searched stays in the engine's table for the search that follows.
+    async fn stop_ponder(&mut self) -> Result<()> {
+        if self.ponder.take().is_some() {
+            self.send("stop").await?;
+            self.read_until("bestmove", Duration::from_secs(10)).await?;
+        }
+        Ok(())
+    }
+
+    /// Stops a ponder that nobody has asked about for `PONDER_IDLE_STOP`.
+    async fn stop_idle_ponder(&mut self) {
+        let idle = matches!(&self.ponder, Some(p) if p.last_request.elapsed() >= PONDER_IDLE_STOP);
+        if idle {
+            if let Err(e) = self.stop_ponder().await {
+                eprintln!("could not stop the idle ponder: {e:#}");
+            }
+        }
+    }
+
+    /// Evaluation-bar request for a position where the human is to move: the engine ponders it
+    /// with no time limit instead of searching it for a fixed time.
+    ///
+    /// The first request for a position starts `go infinite`; later requests for the same
+    /// position leave that search running and just report its latest score. A request for any
+    /// other position (the human has moved) ends the ponder first, so the bot's next search
+    /// starts from a table that already holds what the ponder found.
+    async fn ponder_position(
+        &mut self,
+        fen: &str,
+        hash_mb: u32,
+        clear_hash: bool,
+    ) -> Result<SearchResponse> {
+        if !matches!(&self.ponder, Some(p) if p.fen == fen) {
+            self.stop_ponder().await?;
+            self.configure(hash_mb, None, clear_hash, true).await?;
+            self.send(&format!("position fen {}", fen)).await?;
+            self.send("go infinite").await?;
+            self.ponder = Some(PonderState {
+                fen: fen.to_string(),
+                last_info: None,
+                last_request: Instant::now(),
+            });
+        }
+
+        // Collect what the engine reports for a moment, then answer without stopping it.
+        let deadline = Instant::now() + PONDER_POLL;
+        let mut latest = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(line) = self.read_line_timeout(remaining).await? else { break };
+            if line.starts_with("info depth") && line.contains(" score ") {
+                latest = Some(line);
+            }
+        }
+
+        let state = self.ponder.as_mut().ok_or_else(|| anyhow!("ponder state lost"))?;
+        state.last_request = Instant::now();
+        if latest.is_some() {
+            state.last_info = latest;
+        }
+        Ok(SearchResponse {
+            bestmove: None,
+            raw: state.last_info.iter().cloned().collect(),
+            difficulty: None,
+        })
+    }
+
+    /// Searches the position. `elo` selects a reduced-strength level; `None` is full strength.
+    ///
+    /// The engine process is shared by play and analysis requests, so the strength option is
+    /// written before every search: a weakened game can never leak into the next analysis.
+    ///
+    /// `clear_hash` empties the transposition table first (`ucinewgame`). Levels below Maximum
+    /// always start from an empty table (their calibration was measured that way). At Maximum
+    /// the table is kept for the whole game, so what the engine pondered while the human was
+    /// thinking is still there when the bot searches; it is emptied when a new game starts.
+    async fn best_move(
+        &mut self,
+        fen: &str,
+        movetime_ms: u64,
+        hash_mb: u32,
+        elo: Option<u32>,
+        clear_hash: bool,
+        analysis: bool,
+    ) -> Result<SearchResponse> {
+        self.stop_ponder().await?;
+        self.configure(hash_mb, elo, clear_hash, analysis).await?;
+
         self.send(&format!("position fen {}", fen)).await?;
         self.send(&format!(
             "go movetime {}",
@@ -308,6 +414,11 @@ struct MoveRequest {
     /// engine's hash table when this is set; the bot's own moves (`play`) always do.
     #[serde(default)]
     new_game: Option<bool>,
+    /// `analysis` only: the human is to move in this position and the bot is at full strength,
+    /// so the engine ponders it with no time limit instead of searching it for `movetime_ms`.
+    /// The next request for a different position ends the ponder. Ignored for `play`.
+    #[serde(default)]
+    ponder: Option<bool>,
 }
 
 fn default_movetime() -> u64 { 1000 }
@@ -451,20 +562,31 @@ async fn engine_move(
 
     let mut engine = state.engine.lock().await;
 
+    let new_game = request.new_game.unwrap_or(false);
+    let engine_error = |e: anyhow::Error| (StatusCode::BAD_GATEWAY, format!("Engine error: {e:#}"));
+
+    if mode == "analysis" && request.ponder.unwrap_or(false) {
+        let result = engine
+            .ponder_position(&request.fen, request.hash_mb, new_game)
+            .await
+            .map_err(engine_error)?;
+        return Ok(Json(result));
+    }
+
+    // A reduced level always starts from an empty table, as it always has. Maximum keeps its
+    // table for the whole game (so what was pondered survives) and starts empty per new game.
+    let clear_hash = new_game || (mode == "play" && elo.is_some());
     let result = engine
         .best_move(
             &request.fen,
             request.movetime_ms,
             request.hash_mb,
             elo,
-            mode == "play" || request.new_game.unwrap_or(false),
+            clear_hash,
             mode == "analysis",
         )
         .await
-        .map_err(|e| (
-            StatusCode::BAD_GATEWAY,
-            format!("Engine error: {e:#}"),
-        ))?;
+        .map_err(engine_error)?;
 
     Ok(Json(result))
 }
@@ -509,6 +631,16 @@ async fn main() -> Result<()> {
         benchmark_dir: Arc::new(benchmark_dir),
         engine: Arc::new(Mutex::new(process)),
     };
+
+    // Watchdog: a ponder has no time limit, so make sure it cannot outlive its user. When the
+    // GUI stops asking about the position (tab closed, game over), the engine is stopped.
+    let watchdog = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_secs(1)).await;
+            watchdog.lock().await.stop_idle_ponder().await;
+        }
+    });
 
     let app = Router::new()
         .route("/api/health", get(health))

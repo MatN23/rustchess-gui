@@ -89,6 +89,8 @@ async function until(fn, what, ms = 20000) {
   check("the first request of a new game tells the engine to start fresh", firstAnalyses[0].body.new_game === true, JSON.stringify(firstAnalyses[0].body));
   check("later eval-bar requests do not clear the engine's table", firstAnalyses.slice(1).every(r => r.body.new_game === false), JSON.stringify(firstAnalyses.map(r => r.body.new_game)));
   check("eval-bar requests are analysis and carry no Elo", analysis.length > 0 && analysis.every(r => r.body.elo === undefined), JSON.stringify(analysis[0] && analysis[0].body));
+  check("a reduced level never asks the engine to ponder", analysis.length > 0 && analysis.every(r => r.body.ponder === false), JSON.stringify(analysis.map(r => r.body.ponder)));
+  check("the first play request of a game tells the engine to start fresh", play.body.new_game === true, JSON.stringify(play.body));
 
   // --- engine settings dialog ---
   $("engine-settings").click();
@@ -126,6 +128,8 @@ async function until(fn, what, ms = 20000) {
   check("a second game starts the engine fresh again", afterNew && afterNew.body.new_game === true, JSON.stringify(afterNew && afterNew.body));
   const play2 = requests.find(r => r.body.mode === "play");
   check("Maximum sends no Elo (unmodified engine)", play2 && play2.body.elo === undefined, JSON.stringify(play2 && play2.body));
+  check("at Maximum the eval bar asks the engine to ponder while the human is to move", await until(() => requests.some(r => r.body.mode === "analysis" && r.body.ponder === true), "ponder request"), JSON.stringify(requests.filter(r => r.body.mode === "analysis").map(r => r.body.ponder)));
+  check("the first play request of the second game starts fresh too", play2 && play2.body.new_game === true, JSON.stringify(play2 && play2.body));
 
   console.log(failures === 0 ? "\nALL GUI CHECKS PASSED" : `\n${failures} GUI CHECK(S) FAILED`);
   process.exit(failures === 0 ? 0 : 1);
