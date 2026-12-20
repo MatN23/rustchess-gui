@@ -45,6 +45,24 @@ UCI executable.
 - Local-only API binding
 - Difficulty levels from Beginner 100 to Expert 2400, plus Maximum (the default, unmodified engine)
 - Engine settings panel and benchmark view (see below)
+- **Adaptive** mode: the engine estimates your level from your moves and plays above it (see below)
+
+## Adaptive mode
+
+Tick **Adaptive** (under the Game panel) to play an engine that learns how strong you are during the game and
+plays about 300 levels above that, favouring moves in your style when several are equally good. It needs an engine
+build that includes the `Adaptive` option (RustChessEngine's adaptive mode); with an older engine the checkbox is
+hidden and a request for it is refused with HTTP 501.
+
+- Like a difficulty level, a change made during a game applies from the next new game. While Adaptive is ticked the
+  level list is not used. The evaluation bar always uses the full-strength engine and never ponders under Adaptive.
+- The note under the selector shows what the engine has learned (`your level ≈ …, playing ≈ …`). These numbers are
+  on the engine's own level scale, not a chess.com or Lichess rating, and the estimate is rough above about level 1400.
+- The engine only sees the position it is sent each move, so it works out your move from the position it left; the
+  model is reset by each new game.
+- API: `POST /api/engine/move` accepts `adaptive: true` with `mode: play` (not together with `elo`) and optionally
+  `adaptive_margin` (0-1000, default 300); the reply carries `adaptive: {opponent_level, target, analysed}`.
+  `GET /api/health` and `GET /api/difficulties` report `adaptive_supported`.
 
 ## Difficulty levels
 

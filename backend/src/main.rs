@@ -35,6 +35,12 @@ struct UciProcess {
     supports_book: bool,
     /// The `BookMode` currently set in the engine, so it is only re-sent when it changes.
     book_mode: Option<&'static str>,
+    /// Whether the engine has the `Adaptive` option (plays like the opponent, but better).
+    supports_adaptive: bool,
+    /// The `Adaptive` / `AdaptiveMargin` values currently set in the engine, so they are only
+    /// re-sent when they change.
+    adaptive: Option<bool>,
+    adaptive_margin: Option<u32>,
     /// The opening-book mode for the bot's own moves (`BOOK_MODE`: hybrid, legacy or off).
     play_book_mode: &'static str,
     /// Bytes of an engine line that has been read but is not complete yet. A read that is
@@ -88,6 +94,9 @@ impl UciProcess {
             hash_mb: None,
             supports_book: false,
             book_mode: None,
+            supports_adaptive: false,
+            adaptive: None,
+            adaptive_margin: None,
             play_book_mode: match env::var("BOOK_MODE").ok().as_deref() {
                 Some("legacy") => "legacy",
                 Some("off") => "off",
@@ -105,6 +114,9 @@ impl UciProcess {
             }
             if line.starts_with("option name UCI_LimitStrength ") {
                 process.supports_difficulty = true;
+            }
+            if line.starts_with("option name Adaptive type ") {
+                process.supports_adaptive = true;
             }
             if line.starts_with("option name BookMode ") {
                 process.supports_book = true;
@@ -181,6 +193,7 @@ impl UciProcess {
         &mut self,
         hash_mb: u32,
         elo: Option<u32>,
+        adaptive: Option<u32>,
         clear_hash: bool,
         analysis: bool,
     ) -> Result<()> {
@@ -205,6 +218,26 @@ impl UciProcess {
         } else if elo.is_some() {
             return Err(anyhow!(
                 "This engine build has no difficulty levels. Rebuild the engine (see README)."
+            ));
+        }
+
+        // Adaptive mode is only for the bot's own moves; every other search switches it off, so
+        // it can never leak into the evaluation bar.
+        if self.supports_adaptive {
+            let on = adaptive.is_some();
+            if self.adaptive != Some(on) {
+                self.send(&format!("setoption name Adaptive value {on}")).await?;
+                self.adaptive = Some(on);
+            }
+            if let Some(margin) = adaptive {
+                if self.adaptive_margin != Some(margin) {
+                    self.send(&format!("setoption name AdaptiveMargin value {margin}")).await?;
+                    self.adaptive_margin = Some(margin);
+                }
+            }
+        } else if adaptive.is_some() {
+            return Err(anyhow!(
+                "This engine build has no adaptive mode. Rebuild the engine (see README)."
             ));
         }
 
@@ -258,7 +291,7 @@ impl UciProcess {
     ) -> Result<SearchResponse> {
         if !matches!(&self.ponder, Some(p) if p.fen == fen) {
             self.stop_ponder().await?;
-            self.configure(hash_mb, None, clear_hash, true).await?;
+            self.configure(hash_mb, None, None, clear_hash, true).await?;
             self.send(&format!("position fen {}", fen)).await?;
             self.send("go infinite").await?;
             self.ponder = Some(PonderState {
@@ -288,6 +321,7 @@ impl UciProcess {
             bestmove: None,
             raw: state.last_info.iter().cloned().collect(),
             difficulty: None,
+            adaptive: None,
         })
     }
 
@@ -306,11 +340,12 @@ impl UciProcess {
         movetime_ms: u64,
         hash_mb: u32,
         elo: Option<u32>,
+        adaptive: Option<u32>,
         clear_hash: bool,
         analysis: bool,
     ) -> Result<SearchResponse> {
         self.stop_ponder().await?;
-        self.configure(hash_mb, elo, clear_hash, analysis).await?;
+        self.configure(hash_mb, elo, adaptive, clear_hash, analysis).await?;
 
         self.send(&format!("position fen {}", fen)).await?;
         self.send(&format!(
@@ -338,13 +373,20 @@ impl UciProcess {
             .to_string();
 
         let difficulty = lines.iter().find_map(|l| parse_difficulty_line(l));
+        let adaptive_report = lines.iter().find_map(|l| parse_adaptive_line(l));
 
         if best == "0000" {
             return Ok(SearchResponse {
                 bestmove: None,
                 raw: lines,
                 difficulty,
+                adaptive: adaptive_report,
             });
+        }
+
+        // Adaptive play must really have happened; never fall back to another strength silently.
+        if adaptive.is_some() && adaptive_report.is_none() {
+            return Err(anyhow!("The engine did not report adaptive play."));
         }
 
         // A requested level must actually have been applied; never fall back to full strength
@@ -361,6 +403,7 @@ impl UciProcess {
             bestmove: Some(best),
             raw: lines,
             difficulty,
+            adaptive: adaptive_report,
         })
     }
 }
@@ -388,11 +431,37 @@ fn parse_difficulty_line(line: &str) -> Option<AppliedDifficulty> {
     })
 }
 
+/// What the engine reported about its model of the opponent, from `info string adaptive ...`.
+#[derive(Serialize)]
+struct AdaptiveReport {
+    /// Estimated level of the opponent, on the engine's own difficulty scale (not a rating).
+    opponent_level: f64,
+    /// The level the engine played this move at.
+    target: f64,
+    /// Opponent moves the estimate is based on.
+    analysed: u32,
+}
+
+/// Parses `info string adaptive opponent_level 1600 target 1900 analysed 0 style ...`.
+fn parse_adaptive_line(line: &str) -> Option<AdaptiveReport> {
+    let rest = line.strip_prefix("info string adaptive ")?;
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let value_after = |key: &str| {
+        words.iter().position(|w| *w == key).and_then(|i| words.get(i + 1)).copied()
+    };
+    Some(AdaptiveReport {
+        opponent_level: value_after("opponent_level")?.parse().ok()?,
+        target: value_after("target")?.parse().ok()?,
+        analysed: value_after("analysed")?.parse().ok()?,
+    })
+}
+
 #[derive(Clone)]
 struct AppState {
     engine: Arc<Mutex<UciProcess>>,
     engine_name: Arc<String>,
     supports_difficulty: bool,
+    supports_adaptive: bool,
     benchmark_dir: Arc<PathBuf>,
 }
 
@@ -419,6 +488,13 @@ struct MoveRequest {
     /// The next request for a different position ends the ponder. Ignored for `play`.
     #[serde(default)]
     ponder: Option<bool>,
+    /// `play` only: play like the opponent, but better (the engine's `Adaptive` option). Cannot be
+    /// combined with `elo`. The engine learns from the positions it is sent during one game.
+    #[serde(default)]
+    adaptive: Option<bool>,
+    /// Levels above the estimated opponent level to play at (0-1000, default 300).
+    #[serde(default)]
+    adaptive_margin: Option<u32>,
 }
 
 fn default_movetime() -> u64 { 1000 }
@@ -426,6 +502,7 @@ fn default_hash() -> u32 { 128 }
 
 #[derive(Serialize)]
 struct SearchResponse {
+    adaptive: Option<AdaptiveReport>,
     bestmove: Option<String>,
     raw: Vec<String>,
     /// Present when a reduced-strength level was played.
@@ -438,6 +515,7 @@ struct HealthResponse {
     engine: &'static str,
     engine_id: String,
     difficulty_supported: bool,
+    adaptive_supported: bool,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -446,6 +524,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         engine: "RustChessEngine UCI",
         engine_id: state.engine_name.as_ref().clone(),
         difficulty_supported: state.supports_difficulty,
+        adaptive_supported: state.supports_adaptive,
     })
 }
 
@@ -460,6 +539,7 @@ async fn difficulties(
             "default_index": 0,
             "levels": [],
             "calibration_file": null,
+            "adaptive_supported": state.supports_adaptive,
         })));
     }
 
@@ -472,6 +552,7 @@ async fn difficulties(
     if let Some(obj) = catalog.as_object_mut() {
         obj.insert("supported".into(), true.into());
         obj.insert("engine".into(), state.engine_name.as_ref().clone().into());
+        obj.insert("adaptive_supported".into(), state.supports_adaptive.into());
     }
     Ok(Json(catalog))
 }
@@ -553,6 +634,23 @@ async fn engine_move(
         _ => None,
     };
 
+    let adaptive = match (mode, request.adaptive.unwrap_or(false)) {
+        ("play", true) => Some(request.adaptive_margin.unwrap_or(300).min(1000)),
+        _ => None,
+    };
+    if adaptive.is_some() && elo.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "adaptive and elo cannot be combined".into(),
+        ));
+    }
+    if adaptive.is_some() && !state.supports_adaptive {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "This engine build has no adaptive mode. Rebuild the engine (see README).".into(),
+        ));
+    }
+
     if elo.is_some() && !state.supports_difficulty {
         return Err((
             StatusCode::NOT_IMPLEMENTED,
@@ -582,6 +680,7 @@ async fn engine_move(
             request.movetime_ms,
             request.hash_mb,
             elo,
+            adaptive,
             clear_hash,
             mode == "analysis",
         )
@@ -628,6 +727,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         engine_name: Arc::new(process.id_name.clone()),
         supports_difficulty: process.supports_difficulty,
+        supports_adaptive: process.supports_adaptive,
         benchmark_dir: Arc::new(benchmark_dir),
         engine: Arc::new(Mutex::new(process)),
     };

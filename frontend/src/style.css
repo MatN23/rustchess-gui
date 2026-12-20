@@ -117,6 +117,17 @@ main {
   background: #e8e8e2;
 }
 
+/* Board flipped: White's end of the bar is at the top. */
+.eval-bar.flipped .eval-white {
+  top: 0;
+  bottom: auto;
+}
+
+.eval-bar.flipped .eval-black {
+  top: auto;
+  bottom: 0;
+}
+
 .eval-bar span {
   position: absolute;
   z-index: 2;
@@ -358,6 +369,20 @@ button:hover {
 }
 
 /* Difficulty and engine settings */
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 13px;
+  color: #c9d1cc;
+  cursor: pointer;
+}
+
+.check-row[hidden] {
+  display: none;
+}
 
 .difficulty-row {
   display: flex;

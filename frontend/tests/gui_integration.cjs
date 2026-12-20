@@ -40,7 +40,14 @@ async function until(fn, what, ms = 20000) {
   // Browser APIs jsdom lacks: fetch (recorded) and <dialog>.
   window.fetch = async (url, opts) => {
     if (opts && opts.body) requests.push({ url: String(url), body: JSON.parse(opts.body) });
-    return fetch(url, opts);
+    const res = await fetch(url, opts);
+    // Test hook: replace the engine lines of analysis (eval bar) responses.
+    if (window.__fakeAnalysis && opts && opts.body && JSON.parse(opts.body).mode === "analysis") {
+      const data = await res.json();
+      data.raw = window.__fakeAnalysis;
+      return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return res;
   };
   window.HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
   window.HTMLDialogElement.prototype.close = function () { this.removeAttribute("open"); this.dispatchEvent(new window.Event("close")); };
@@ -130,6 +137,66 @@ async function until(fn, what, ms = 20000) {
   check("Maximum sends no Elo (unmodified engine)", play2 && play2.body.elo === undefined, JSON.stringify(play2 && play2.body));
   check("at Maximum the eval bar asks the engine to ponder while the human is to move", await until(() => requests.some(r => r.body.mode === "analysis" && r.body.ponder === true), "ponder request"), JSON.stringify(requests.filter(r => r.body.mode === "analysis").map(r => r.body.ponder)));
   check("the first play request of the second game starts fresh too", play2 && play2.body.new_game === true, JSON.stringify(play2 && play2.body));
+
+  // --- adaptive mode (only when the engine advertises it) ---
+  if (!$("adaptive-row").hidden) {
+    const box = $("adaptive");
+    check("adaptive option is shown when the engine supports it", true);
+    box.checked = true;
+    box.dispatchEvent(new window.Event("change"));
+    check("mid-game choice is pending", $("difficulty-note").textContent.startsWith("Adaptive") && $("difficulty-note").textContent.includes("applies from the next game"), $("difficulty-note").textContent);
+    check("the level list is disabled while adaptive is selected", select.disabled === true);
+    check("label still shows the level in play", $("opponent-label").textContent.endsWith("· Maximum"), $("opponent-label").textContent);
+
+    requests.length = 0;
+    $("new").click();
+    check("new game applies adaptive", await until(() => $("opponent-label").textContent.endsWith("· Adaptive"), "label"), $("opponent-label").textContent);
+    check("engine moves first with adaptive", await until(() => requests.some(r => r.body.mode === "play"), "adaptive play request"));
+    const ad = requests.find(r => r.body.mode === "play");
+    check("adaptive play sends adaptive:true and no Elo", ad && ad.body.adaptive === true && ad.body.elo === undefined, JSON.stringify(ad && ad.body));
+    check("the note reports what the engine learned", await until(() => $("difficulty-note").textContent.includes("still learning") || $("difficulty-note").textContent.includes("your level"), "adaptive note"), $("difficulty-note").textContent);
+    await until(() => requests.some(r => r.body.mode === "analysis"), "analysis under adaptive");
+    check("the engine finishes its adaptive move", await until(() => $("engine-thinking").textContent === "" && doc.querySelector("#moves, .moves") !== null, "engine move done"));
+    const an = requests.filter(r => r.body.mode === "analysis");
+    check("the eval bar is never adaptive and never ponders while adaptive is on", an.length > 0 && an.every(r => r.body.adaptive === undefined && r.body.ponder !== true), JSON.stringify(an.map(r => r.body)));
+
+    // Turning it off again returns to the chosen level from the next game.
+    box.checked = false;
+    box.dispatchEvent(new window.Event("change"));
+    check("the level list is enabled again", select.disabled === false);
+    requests.length = 0;
+    $("new").click();
+    check("new game leaves adaptive", await until(() => $("opponent-label").textContent.endsWith("· Maximum"), "label"), $("opponent-label").textContent);
+    await until(() => requests.some(r => r.body.mode === "play"), "play request after adaptive");
+    const back = requests.find(r => r.body.mode === "play");
+    check("leaving adaptive stops sending it", back && back.body.adaptive === undefined, JSON.stringify(back && back.body));
+  } else {
+    console.log("SKIP  adaptive checks: this engine build has no adaptive mode");
+  }
+
+  // --- eval bar: follows the board orientation, and a mate fills it completely ---
+  {
+    const bar = $("eval-bar");
+    const before = bar.classList.contains("flipped");
+    $("flip").click();
+    check("flipping the board flips the bar", bar.classList.contains("flipped") !== before);
+    $("flip").click();
+    check("flipping back restores the bar", bar.classList.contains("flipped") === before);
+
+    for (const [line, label] of [["info depth 20 score mate 3 pv e2e4", "a mate for the side to move"], ["info depth 20 score mate -2 pv e2e4", "a mate against the side to move"]]) {
+      window.__fakeAnalysis = [line];
+      $("new").click();
+      const settled = await until(() => $("eval-white").style.height !== "50%", "bar update");
+      const h = $("eval-white").style.height;
+      check(`${label} fills the bar completely`, settled && (h === "100%" || h === "0%"), `white height ${h}`);
+      check(`${label}: the black part is the exact complement`, $("eval-black").style.height === (h === "100%" ? "0%" : "100%"), `black height ${$("eval-black").style.height}`);
+    }
+    window.__fakeAnalysis = [ "info depth 20 score cp 5000 pv e2e4" ];
+    $("new").click();
+    await until(() => $("eval-white").style.height !== "50%", "bar update");
+    check("a large ordinary advantage still stops short of the ends", ["95%", "5%"].includes($("eval-white").style.height), $("eval-white").style.height);
+    window.__fakeAnalysis = null;
+  }
 
   console.log(failures === 0 ? "\nALL GUI CHECKS PASSED" : `\n${failures} GUI CHECK(S) FAILED`);
   process.exit(failures === 0 ? 0 : 1);

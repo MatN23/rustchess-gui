@@ -440,3 +440,66 @@ fn a_reduced_level_never_ponders_and_still_starts_each_move_from_an_empty_table(
     assert!(v["bestmove"].is_string(), "{v}");
     assert_eq!(v["difficulty"]["target_elo"], 1200, "{v}");
 }
+
+// ---- adaptive mode ------------------------------------------------------------------------
+
+fn adaptive_supported(server: &Server) -> bool {
+    let (status, body) = http(&server.addr, "GET", "/api/health", None);
+    assert_eq!(status, 200);
+    json(&body)["adaptive_supported"] == true
+}
+
+#[test]
+fn adaptive_play_is_applied_reported_and_never_leaks_into_analysis_or_other_play() {
+    let engine = need_engine!();
+    let server = start_server(&engine, &[]);
+    if !adaptive_supported(&server) {
+        eprintln!("SKIPPED: this engine build has no adaptive mode");
+        return;
+    }
+    let (status, v, text) = mv(&server, MIDDLEGAME, r#","adaptive":true,"mode":"play""#);
+    assert_eq!(status, 200, "{text}");
+    assert!(v["bestmove"].as_str().unwrap().len() >= 4);
+    assert!(v["difficulty"].is_null(), "adaptive is not a fixed level: {text}");
+    assert!(v["adaptive"]["opponent_level"].is_number(), "{text}");
+    assert!(v["adaptive"]["target"].is_number(), "{text}");
+    assert_eq!(v["adaptive"]["analysed"], 0, "nothing to learn from on the first move");
+
+    // The evaluation bar is never adaptive, even if the request asks for it.
+    let (status, a, text) = mv(&server, MIDDLEGAME, r#","adaptive":true,"mode":"analysis""#);
+    assert_eq!(status, 200, "{text}");
+    assert!(a["adaptive"].is_null(), "analysis must not be adaptive: {text}");
+
+    // Neither is an ordinary request, nor a fixed level, afterwards.
+    let (_, full, _) = mv(&server, MIDDLEGAME, "");
+    assert!(full["adaptive"].is_null() && full["difficulty"].is_null());
+    let (_, weak, _) = mv(&server, MIDDLEGAME, r#","elo":800,"mode":"play""#);
+    assert!(weak["adaptive"].is_null());
+    assert_eq!(weak["difficulty"]["target_elo"], 800);
+
+    // And adaptive works again after all of that.
+    let (_, again, text) = mv(&server, MIDDLEGAME, r#","adaptive":true,"adaptive_margin":0,"mode":"play""#);
+    assert!(again["adaptive"]["target"].is_number(), "{text}");
+}
+
+#[test]
+fn adaptive_cannot_be_combined_with_a_level() {
+    let engine = need_engine!();
+    let server = start_server(&engine, &[]);
+    if !adaptive_supported(&server) {
+        eprintln!("SKIPPED: this engine build has no adaptive mode");
+        return;
+    }
+    let (status, _, text) = mv(&server, MIDDLEGAME, r#","adaptive":true,"elo":800,"mode":"play""#);
+    assert_eq!(status, 400, "{text}");
+}
+
+#[test]
+fn health_and_catalog_report_adaptive_support() {
+    let engine = need_engine!();
+    let server = start_server(&engine, &[]);
+    let (_, body) = http(&server.addr, "GET", "/api/health", None);
+    assert!(json(&body)["adaptive_supported"].is_boolean());
+    let (_, body) = http(&server.addr, "GET", "/api/difficulties", None);
+    assert!(json(&body)["adaptive_supported"].is_boolean());
+}

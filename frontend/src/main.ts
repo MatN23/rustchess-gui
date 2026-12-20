@@ -100,6 +100,11 @@ root.innerHTML = `
           </label>
         </div>
 
+        <label id="adaptive-row" class="check-row" hidden>
+          <input type="checkbox" id="adaptive" />
+          Adaptive: plays like you, but better
+        </label>
+
         <div class="difficulty-row">
           <small id="difficulty-note"></small>
           <button id="engine-settings" class="text-button">Engine settings</button>
@@ -193,6 +198,7 @@ interface Level {
 }
 
 interface Catalog {
+  adaptive_supported?: boolean;
   supported: boolean;
   engine: string;
   default_index: number;
@@ -258,12 +264,35 @@ let engineName = "";
 let selectedLevel: Level | null = null;
 let activeLevel: Level | null = null;
 
+// Adaptive mode (the engine plays like the opponent, but better). It follows the same rule as the
+// level: a change during a game applies from the next new game.
+let adaptiveSupported = false;
+let selectedAdaptive = false;
+let activeAdaptive = false;
+
+interface AdaptiveReport {
+  opponent_level: number;
+  target: number;
+  analysed: number;
+}
+let adaptiveReport: AdaptiveReport | null = null;
+
 const esc = (value: unknown) =>
   String(value).replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
+function requestedAdaptive(): boolean {
+  return adaptiveSupported && activeAdaptive;
+}
+
 function requestedElo(): number | undefined {
+  if (requestedAdaptive()) return undefined; // adaptive picks its own level
   return activeLevel && !activeLevel.full_strength ? activeLevel.elo : undefined;
+}
+
+function adaptiveSummary(): string {
+  if (!adaptiveReport || adaptiveReport.analysed === 0) return "still learning your level";
+  return `your level ≈ ${Math.round(adaptiveReport.opponent_level)}, playing ≈ ${Math.round(adaptiveReport.target)}`;
 }
 
 function statusSummary(level: Level): string {
@@ -288,7 +317,16 @@ function renderDifficultyNote() {
     return;
   }
 
-  const pending = selectedLevel !== activeLevel ? " · applies from the next game" : "";
+  const pending =
+    selectedLevel !== activeLevel || selectedAdaptive !== activeAdaptive
+      ? " · applies from the next game"
+      : "";
+
+  if (selectedAdaptive) {
+    const learned = activeAdaptive ? ` · ${adaptiveSummary()}` : "";
+    note.textContent = `Adaptive: plays like you, but better${learned}${pending}`;
+    return;
+  }
 
   note.textContent = selectedLevel.full_strength
     ? `Full engine strength${pending}`
@@ -297,6 +335,8 @@ function renderDifficultyNote() {
 
 function applySelectedLevel() {
   activeLevel = selectedLevel;
+  activeAdaptive = selectedAdaptive;
+  adaptiveReport = null; // a new game starts a new model of the opponent
   renderDifficultyNote();
 }
 
@@ -336,6 +376,9 @@ async function loadDifficulties() {
 
     const catalog = await response.json() as Catalog;
     engineName = catalog.engine || engineName;
+
+    adaptiveSupported = catalog.adaptive_supported === true;
+    ($("adaptive-row") as HTMLElement).hidden = !adaptiveSupported;
 
     if (!catalog.supported || catalog.levels.length === 0) {
       select.disabled = true;
@@ -385,6 +428,20 @@ function renderEngineDetails() {
     rows.push(detailRow("Engine", engineName || "Unknown"));
     $("engine-details").innerHTML = rows.join("");
     $("engine-note").textContent = "";
+    return;
+  }
+
+  if (requestedAdaptive()) {
+    rows.push(detailRow("Difficulty", "Adaptive"));
+    rows.push(detailRow(
+      "How it plays",
+      "Estimates your level from your moves and plays about 300 levels above it"
+    ));
+    rows.push(detailRow("Right now", adaptiveSummary()));
+    rows.push(detailRow("Engine", engineName || "Unknown"));
+    $("engine-details").innerHTML = rows.join("");
+    $("engine-note").textContent =
+      "Levels are this engine's own scale, not a chess.com or Lichess rating. The estimate is rough above about level 1400.";
     return;
   }
 
@@ -606,7 +663,11 @@ function render() {
   $("opponent-label").textContent =
     `Engine · ${
       humanColor === "white" ? "Black" : "White"
-    } · ${activeLevel ? (activeLevel.full_strength ? "Maximum" : activeLevel.label) : "Maximum"}`;
+    } · ${
+      requestedAdaptive()
+        ? "Adaptive"
+        : activeLevel ? (activeLevel.full_strength ? "Maximum" : activeLevel.label) : "Maximum"
+    }`;
 
   $("turn-label").textContent = game.isGameOver()
     ? "Game over"
@@ -621,6 +682,9 @@ function render() {
 
   $("engine-thinking").textContent =
     busy ? "Thinking…" : "";
+
+  // The bar follows the board: White's side of the bar is on White's side of the board.
+  $("eval-bar").classList.toggle("flipped", boardOrientation === "black");
 
   board.set({
     fen: game.fen(),
@@ -732,8 +796,8 @@ function updateEvaluation(raw: string[], fen: string) {
       ? score.value
       : -score.value;
 
-    if (mateForWhite > 0) setEvaluation("White winning", 95);
-    else if (mateForWhite < 0) setEvaluation("Black winning", 5);
+    if (mateForWhite > 0) setEvaluation("White winning", 100);
+    else if (mateForWhite < 0) setEvaluation("Black winning", 0);
     else setEvaluation("Equal", 50);
   } else {
     const cpForWhite = sideToMove === "white"
@@ -762,7 +826,7 @@ function scheduleContinuousAnalysis() {
     setEvaluation(game.isCheckmate()
       ? (game.turn() === "w" ? "Black winning" : "White winning")
       : "Equal", game.isCheckmate()
-        ? (game.turn() === "w" ? 5 : 95)
+        ? (game.turn() === "w" ? 0 : 100)
         : 50);
     return;
   }
@@ -773,7 +837,8 @@ function scheduleContinuousAnalysis() {
     if (generation !== analysisGeneration || game.fen() !== positionFen) return;
 
     const sentGame = gameNumber;
-    const ponderOwnPosition = requestedElo() === undefined && game.turn() === humanColor[0];
+    const ponderOwnPosition =
+      requestedElo() === undefined && !requestedAdaptive() && game.turn() === humanColor[0];
 
     try {
       const response = await fetch("http://127.0.0.1:8787/api/engine/move", {
@@ -846,6 +911,8 @@ async function engineTurn() {
           mode: "play",
           // Omitted (undefined) for Maximum, which is the unmodified engine.
           elo: requestedElo(),
+          // Only sent when Adaptive is on for this game.
+          adaptive: requestedAdaptive() ? true : undefined,
           // Maximum keeps the engine's table for the whole game; this empties it once per game.
           new_game: engineGame !== sentGame
         })
@@ -862,10 +929,16 @@ async function engineTurn() {
     const result = await response.json() as {
       bestmove: string | null;
       raw: string[];
+      adaptive?: AdaptiveReport | null;
     };
 
     if (!result.bestmove) {
       throw new Error("Engine returned no legal move.");
+    }
+
+    if (result.adaptive) {
+      adaptiveReport = result.adaptive;
+      renderDifficultyNote();
     }
 
     updateEvaluation(result.raw, game.fen());
@@ -978,6 +1051,20 @@ $("copy-fen").addEventListener("click", async () => {
 $("difficulty").addEventListener("change", event => {
   const index = Number((event.target as HTMLSelectElement).value);
   selectedLevel = levels[index] ?? selectedLevel;
+
+  if (!busy && (game.history().length === 0 || game.isGameOver())) {
+    applySelectedLevel();
+    render();
+  } else {
+    renderDifficultyNote();
+  }
+});
+
+// Adaptive: same rule as the level, it applies at once before a game has started, otherwise from
+// the next new game. While it is selected the level list is not used, so it is disabled.
+$("adaptive").addEventListener("change", event => {
+  selectedAdaptive = (event.target as HTMLInputElement).checked;
+  ($("difficulty") as HTMLSelectElement).disabled = selectedAdaptive;
 
   if (!busy && (game.history().length === 0 || game.isGameOver())) {
     applySelectedLevel();
