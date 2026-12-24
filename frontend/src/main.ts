@@ -199,6 +199,7 @@ interface Level {
 
 interface Catalog {
   adaptive_supported?: boolean;
+  nnue?: string | null;
   supported: boolean;
   engine: string;
   default_index: number;
@@ -267,6 +268,8 @@ let activeLevel: Level | null = null;
 // Adaptive mode (the engine plays like the opponent, but better). It follows the same rule as the
 // level: a change during a game applies from the next new game.
 let adaptiveSupported = false;
+// The NNUE net the backend loaded, if any. The engine uses it at Maximum and for the eval bar only.
+let nnueNet: string | null = null;
 let selectedAdaptive = false;
 let activeAdaptive = false;
 
@@ -377,6 +380,7 @@ async function loadDifficulties() {
     const catalog = await response.json() as Catalog;
     engineName = catalog.engine || engineName;
 
+    nnueNet = catalog.nnue ?? null;
     adaptiveSupported = catalog.adaptive_supported === true;
     ($("adaptive-row") as HTMLElement).hidden = !adaptiveSupported;
 
@@ -466,6 +470,15 @@ function renderEngineDetails() {
       ? "Full search, limited by the Engine time setting"
       : `Up to depth ${level.max_depth}, about ${level.node_budget.toLocaleString()} nodes per move`
   ));
+
+  if (nnueNet) {
+    rows.push(detailRow(
+      "Evaluation",
+      level.full_strength
+        ? `NNUE (${nnueNet})`
+        : "Handcrafted (the levels were calibrated on it; NNUE is used at Maximum)"
+    ));
+  }
 
   rows.push(detailRow(
     "Blunder check",

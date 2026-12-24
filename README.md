@@ -95,7 +95,13 @@ benchmarked against Stockfish (see `backend/engine/BENCHMARKING.md`), and until 
   selector is disabled and the app plays at full strength; a request for a level is refused rather
   than silently played at full strength.
 
-Optional backend settings (environment variables): `ENGINE_PATH`, `BOOK_MODE`, `BACKEND_ADDR` (default
+- NNUE. If the engine has NNUE support, the backend loads `nnue/net_r3.nnue` (looked up in the engine's source
+  folder and in `backend/engine/nnue/`) or the net named by `NNUE_FILE` (`NNUE_FILE=off` disables it). The net is
+  used for Maximum strength and for the evaluation bar only; the difficulty levels and Adaptive mode keep the
+  handcrafted evaluation they were calibrated on. The backend log says whether a net was loaded, and
+  `/api/health` reports it in `nnue`.
+
+Optional backend settings (environment variables): `ENGINE_PATH`, `BOOK_MODE`, `NNUE_FILE`, `BACKEND_ADDR` (default
 `127.0.0.1:8787`), `BENCHMARK_DIR` (default `backend/engine/benchmarks`) and `CALIBRATION_FILE`
 (default `<BENCHMARK_DIR>/calibration.json`, loaded if present).
 

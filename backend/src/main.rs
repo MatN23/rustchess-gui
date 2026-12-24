@@ -41,6 +41,14 @@ struct UciProcess {
     /// re-sent when they change.
     adaptive: Option<bool>,
     adaptive_margin: Option<u32>,
+    /// The name of the NNUE net loaded into the engine (`NNUE_FILE`), if any. NNUE is only used
+    /// for full-strength play and for the evaluation bar: the difficulty levels were calibrated
+    /// on the handcrafted evaluation, so they keep using it.
+    nnue_net: Option<String>,
+    /// The `UseNNUE` value currently set in the engine, so it is only re-sent when it changes.
+    nnue_on: Option<bool>,
+    /// Whether the engine has the `UseNNUE` and `EvalFile` options.
+    supports_nnue: bool,
     /// The opening-book mode for the bot's own moves (`BOOK_MODE`: hybrid, legacy or off).
     play_book_mode: &'static str,
     /// Bytes of an engine line that has been read but is not complete yet. A read that is
@@ -97,6 +105,9 @@ impl UciProcess {
             supports_adaptive: false,
             adaptive: None,
             adaptive_margin: None,
+            nnue_net: None,
+            nnue_on: None,
+            supports_nnue: false,
             play_book_mode: match env::var("BOOK_MODE").ok().as_deref() {
                 Some("legacy") => "legacy",
                 Some("off") => "off",
@@ -117,6 +128,9 @@ impl UciProcess {
             }
             if line.starts_with("option name Adaptive type ") {
                 process.supports_adaptive = true;
+            }
+            if line.starts_with("option name UseNNUE ") {
+                process.supports_nnue = true;
             }
             if line.starts_with("option name BookMode ") {
                 process.supports_book = true;
@@ -165,6 +179,28 @@ impl UciProcess {
                 return Ok(lines);
             }
         }
+    }
+
+    /// Loads an NNUE net into the engine. The engine keeps the handcrafted evaluation unless
+    /// `UseNNUE` is on, and `EvalFile` must be set before `UseNNUE`. On any error the engine is
+    /// left on the handcrafted evaluation and the error is returned.
+    async fn load_nnue(&mut self, path: &Path) -> Result<()> {
+        if !self.supports_nnue {
+            return Err(anyhow!("this engine build has no NNUE support"));
+        }
+        self.send(&format!("setoption name EvalFile value {}", path.display())).await?;
+        self.send("setoption name UseNNUE value true").await?;
+        self.send("isready").await?;
+        let lines = self.read_until("readyok", Duration::from_secs(30)).await?;
+        if let Some(bad) = lines.iter().find(|l| l.starts_with("info string NNUE load failed") || l.starts_with("info string UseNNUE:")) {
+            self.send("setoption name UseNNUE value false").await?;
+            self.send("isready").await?;
+            self.read_until("readyok", Duration::from_secs(10)).await?;
+            return Err(anyhow!("{bad}"));
+        }
+        self.nnue_net = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.nnue_on = Some(true);
+        Ok(())
     }
 
     /// Loads a saved calibration table into the engine so level statuses can be reported.
@@ -239,6 +275,15 @@ impl UciProcess {
             return Err(anyhow!(
                 "This engine build has no adaptive mode. Rebuild the engine (see README)."
             ));
+        }
+
+        // NNUE only for full-strength play and the evaluation bar (see `nnue_net`).
+        if self.nnue_net.is_some() {
+            let on = elo.is_none() && adaptive.is_none();
+            if self.nnue_on != Some(on) {
+                self.send(&format!("setoption name UseNNUE value {on}")).await?;
+                self.nnue_on = Some(on);
+            }
         }
 
         // Resizing reallocates (and empties) the table, so it is only done when the requested size
@@ -462,6 +507,7 @@ struct AppState {
     engine_name: Arc<String>,
     supports_difficulty: bool,
     supports_adaptive: bool,
+    nnue: Arc<Option<String>>,
     benchmark_dir: Arc<PathBuf>,
 }
 
@@ -516,6 +562,8 @@ struct HealthResponse {
     engine_id: String,
     difficulty_supported: bool,
     adaptive_supported: bool,
+    /// The NNUE net used for full-strength play and the evaluation bar, if one is loaded.
+    nnue: Option<String>,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -525,6 +573,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         engine_id: state.engine_name.as_ref().clone(),
         difficulty_supported: state.supports_difficulty,
         adaptive_supported: state.supports_adaptive,
+        nnue: state.nnue.as_ref().clone(),
     })
 }
 
@@ -540,6 +589,7 @@ async fn difficulties(
             "levels": [],
             "calibration_file": null,
             "adaptive_supported": state.supports_adaptive,
+            "nnue": state.nnue.as_ref(),
         })));
     }
 
@@ -553,6 +603,7 @@ async fn difficulties(
         obj.insert("supported".into(), true.into());
         obj.insert("engine".into(), state.engine_name.as_ref().clone().into());
         obj.insert("adaptive_supported".into(), state.supports_adaptive.into());
+        obj.insert("nnue".into(), serde_json::json!(state.nnue.as_ref()));
     }
     Ok(Json(catalog))
 }
@@ -724,7 +775,39 @@ async fn main() -> Result<()> {
         println!("Loaded calibration from {}", calibration_file.display());
     }
 
+    // NNUE: `NNUE_FILE=/path/net.nnue` picks a net, `NNUE_FILE=off` turns it off. Without it the
+    // backend looks for `nnue/net_r3.nnue` in the engine's source folder (three levels above
+    // `target/release/chess_uci`) and in `backend/engine/nnue/`.
+    if process.supports_nnue {
+        let chosen = match env::var("NNUE_FILE") {
+            Ok(v) if v.eq_ignore_ascii_case("off") => None,
+            Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
+            _ => {
+                let mut found = None;
+                for dir in engine_path.ancestors().skip(1).take(3).map(Path::to_path_buf).chain([manifest.join("engine")]) {
+                    let candidate = dir.join("nnue/net_r3.nnue");
+                    if candidate.is_file() {
+                        found = Some(candidate);
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        if let Some(path) = chosen {
+            // The engine runs from this process's folder, so hand it an absolute path.
+            let path = fs::canonicalize(&path).unwrap_or(path);
+            match process.load_nnue(&path).await {
+                Ok(()) => println!("NNUE: using {} for full-strength play and the evaluation bar", path.display()),
+                Err(e) => eprintln!("NNUE: could not load {}: {e:#} (using the handcrafted evaluation)", path.display()),
+            }
+        } else {
+            println!("NNUE: no net found (set NNUE_FILE to use one); using the handcrafted evaluation");
+        }
+    }
+
     let state = AppState {
+        nnue: Arc::new(process.nnue_net.clone()),
         engine_name: Arc::new(process.id_name.clone()),
         supports_difficulty: process.supports_difficulty,
         supports_adaptive: process.supports_adaptive,
