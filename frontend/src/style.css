@@ -36,6 +36,19 @@ header {
   margin-bottom: 28px;
 }
 
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.logo {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  border-radius: 10px;
+}
+
 .eyebrow {
   font: 500 10px 'DM Mono', monospace;
   letter-spacing: 2px;
@@ -551,5 +564,10 @@ footer {
 
   h1 {
     font-size: 22px;
+  }
+
+  .logo {
+    width: 36px;
+    height: 36px;
   }
 }

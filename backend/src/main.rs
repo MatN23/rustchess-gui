@@ -569,7 +569,7 @@ struct HealthResponse {
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
-        engine: "RustChessEngine UCI",
+        engine: "Gossan UCI",
         engine_id: state.engine_name.as_ref().clone(),
         difficulty_supported: state.supports_difficulty,
         adaptive_supported: state.supports_adaptive,
@@ -836,7 +836,7 @@ async fn main() -> Result<()> {
     let address = env::var("BACKEND_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
     let listener = tokio::net::TcpListener::bind(&address).await?;
 
-    println!("RustChess backend listening on http://{address}");
+    println!("Gossan backend listening on http://{address}");
 
     axum::serve(listener, app).await?;
 

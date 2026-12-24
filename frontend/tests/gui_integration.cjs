@@ -106,7 +106,7 @@ async function until(fn, what, ms = 20000) {
   const details = $("engine-details").textContent;
   check("shows difficulty + target", details.includes("Beginner 800") && details.includes("Target Elo800"), details);
   check("estimated Elo is 'Not measured yet' for an unbenchmarked level", details.includes("Not measured yet"), details);
-  check("shows search limits, blunder check and engine", /Up to depth \d/.test(details) && details.includes("Always on") && details.includes("RustChessEngine"), details);
+  check("shows search limits, blunder check and engine", /Up to depth \d/.test(details) && details.includes("Always on") && (details.includes("Gossan") || details.includes("RustChessEngine")), details);
   const loaded = await until(() => $("benchmark-results").textContent.trim() !== "", "benchmark panel");
   const benchText = $("benchmark-results").textContent;
   if (benchText.includes("No benchmark results yet")) {

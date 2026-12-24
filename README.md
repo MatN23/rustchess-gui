@@ -1,6 +1,9 @@
-# RustChess Local
+<p align="center"><img src="frontend/public/icon-192.png" alt="Gossan logo" width="128" height="128" /></p>
 
-A local human-vs-RustChessEngine application. The Rust chess engine is cloned into
+# Gossan (local GUI)
+
+A local human-vs-Gossan application (Gossan was called RustChessEngine; the GitHub repositories keep that
+name). The Rust chess engine is cloned into
 `backend/engine` by `./setup.sh` and built as a release UCI executable.
 
 ## Requirements
@@ -51,7 +54,7 @@ UCI executable.
 
 Tick **Adaptive** (under the Game panel) to play an engine that learns how strong you are during the game and
 plays about 300 levels above that, favouring moves in your style when several are equally good. It needs an engine
-build that includes the `Adaptive` option (RustChessEngine's adaptive mode); with an older engine the checkbox is
+build that includes the `Adaptive` option (Gossan's adaptive mode); with an older engine the checkbox is
 hidden and a request for it is refused with HTTP 501.
 
 - Like a difficulty level, a change made during a game applies from the next new game. While Adaptive is ticked the

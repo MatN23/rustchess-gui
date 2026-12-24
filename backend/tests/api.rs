@@ -129,7 +129,7 @@ fn health_reports_the_engine_and_difficulty_support() {
     let v = json(&body);
     assert_eq!(v["status"], "ok");
     assert_eq!(v["difficulty_supported"], true);
-    assert!(v["engine_id"].as_str().unwrap().contains("RustChessEngine"));
+    assert!(v["engine_id"].as_str().unwrap().contains("Gossan") || v["engine_id"].as_str().unwrap().contains("RustChessEngine"));
 }
 
 #[test]

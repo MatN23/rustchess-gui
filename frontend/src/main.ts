@@ -12,9 +12,12 @@ const root = document.querySelector<HTMLDivElement>("#app")!;
 root.innerHTML = `
 <div class="shell">
   <header>
-    <div>
-      <div class="eyebrow">LOCAL CHESS APPLICATION</div>
-      <h1>RustChess<span>Engine</span></h1>
+    <div class="brand">
+      <img class="logo" src="/logo.png" alt="" width="44" height="44" />
+      <div>
+        <div class="eyebrow">LOCAL CHESS APPLICATION</div>
+        <h1>Goss<span>an</span></h1>
+      </div>
     </div>
     <div class="status">
       <i></i>
@@ -27,7 +30,7 @@ root.innerHTML = `
       <div class="player">
         <div class="avatar">♟</div>
         <div>
-          <b id="opponent">RustChessEngine</b>
+          <b id="opponent">Gossan</b>
           <small id="opponent-label">Engine · Black</small>
         </div>
         <span id="engine-thinking" class="thinking"></span>
