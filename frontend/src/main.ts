@@ -108,6 +108,12 @@ root.innerHTML = `
           Adaptive: plays like you, but better
         </label>
 
+        <label class="check-row">
+          <input type="checkbox" id="feedback-on" checked />
+          Move feedback
+        </label>
+        <div id="feedback" class="feedback" aria-live="polite"></div>
+
         <div class="difficulty-row">
           <small id="difficulty-note"></small>
           <button id="engine-settings" class="text-button">Engine settings</button>
@@ -733,6 +739,55 @@ function render() {
   });
 }
 
+// ---- Move feedback -----------------------------------------------------------------------
+// A second small engine in the backend rates each human move. It never delays the opponent.
+let feedbackGeneration = 0;
+
+function clearFeedback() {
+  feedbackGeneration++;
+  $("feedback").textContent = "";
+}
+
+async function requestFeedback(fen: string, fenAfter: string, uci: string, san: string) {
+  clearFeedback();
+  if (!($("feedback-on") as HTMLInputElement).checked) return;
+  if (game.isCheckmate()) {
+    $("feedback").textContent = `${san}: checkmate!`;
+    return;
+  }
+  if (game.isGameOver()) return;
+
+  const generation = feedbackGeneration;
+  $("feedback").textContent = `${san}: checking…`;
+
+  try {
+    const response = await fetch(`${API}/api/feedback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fen, fen_after: fenAfter, move: uci })
+    });
+    if (!response.ok) throw new Error(await response.text());
+
+    const result = await response.json() as { verdict: string; best_move: string };
+    if (generation !== feedbackGeneration) return;
+
+    let text = `${san}: ${result.verdict}`;
+    if (result.verdict !== "Best move" && result.verdict !== "Excellent move") {
+      const best = new Chess(fen).move({
+        from: result.best_move.slice(0, 2),
+        to: result.best_move.slice(2, 4),
+        promotion: result.best_move[4]
+      });
+      text += `. Engine preferred ${best.san}.`;
+    }
+    $("feedback").textContent = text;
+  } catch {
+    if (generation === feedbackGeneration) {
+      $("feedback").textContent = "Feedback unavailable.";
+    }
+  }
+}
+
 async function onHumanMove(from: string, to: string) {
   if (
     busy ||
@@ -763,6 +818,7 @@ async function onHumanMove(from: string, to: string) {
   }
 
   try {
+    const fenBefore = game.fen();
     const move = game.move({
       from: from as Square,
       to: to as Square,
@@ -773,6 +829,7 @@ async function onHumanMove(from: string, to: string) {
 
     render();
     scheduleContinuousAnalysis();
+    void requestFeedback(fenBefore, game.fen(), move.from + move.to + (move.promotion ?? ""), move.san);
 
     if (!game.isGameOver()) {
       await engineTurn();
@@ -992,6 +1049,7 @@ function startGame() {
   gameNumber++;
 
   game.reset();
+  clearFeedback();
 
   lastMove = undefined;
 
@@ -1006,6 +1064,8 @@ function startGame() {
   }
 }
 
+$("feedback-on").addEventListener("change", clearFeedback);
+
 // New game.
 $("new").addEventListener("click", () => {
   startGame();
@@ -1018,6 +1078,7 @@ $("undo").addEventListener("click", () => {
   }
 
   game.undo();
+  clearFeedback();
 
   if (
     game.history().length &&

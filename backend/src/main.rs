@@ -504,6 +504,9 @@ fn parse_adaptive_line(line: &str) -> Option<AdaptiveReport> {
 #[derive(Clone)]
 struct AppState {
     engine: Arc<Mutex<UciProcess>>,
+    /// A second, small engine that only rates the human's moves, so feedback never interrupts
+    /// the opponent's search or its hash table.
+    coach: Arc<Mutex<UciProcess>>,
     engine_name: Arc<String>,
     supports_difficulty: bool,
     supports_adaptive: bool,
@@ -652,6 +655,99 @@ async fn latest_benchmark(
         "report": report,
         "progress": progress,
     })))
+}
+
+/// Feedback engine limits: one thread, a 64 MB table, two short searches per human move.
+const COACH_HASH_MB: u32 = 64;
+const COACH_MOVETIME_MS: u64 = 200;
+
+#[derive(Deserialize)]
+struct FeedbackRequest {
+    /// Position before the human's move.
+    fen: String,
+    /// Position after it. The GUI only asks when the game is not over.
+    fen_after: String,
+    /// The move played, in UCI notation (`e2e4`, `e7e8q`).
+    #[serde(rename = "move")]
+    played: String,
+}
+
+#[derive(Serialize)]
+struct FeedbackResponse {
+    verdict: &'static str,
+    best_move: String,
+    /// Drop in the mover's winning chances, in percentage points.
+    win_loss: f64,
+}
+
+/// Winning chance (0-100) for the side to move, from the last score the engine reported.
+fn win_chance(lines: &[String]) -> Option<f64> {
+    lines.iter().rev().filter(|l| l.starts_with("info ")).find_map(|line| {
+        let mut words = line.split_whitespace().skip_while(|w| *w != "score").skip(1);
+        let kind = words.next()?;
+        let value: i32 = words.next()?.parse().ok()?;
+        let cp = match kind {
+            "cp" => value.clamp(-1500, 1500),
+            "mate" if value > 0 => 10_000,
+            "mate" => -10_000,
+            _ => return None,
+        };
+        Some(100.0 / (1.0 + (-0.00368208 * f64::from(cp)).exp()))
+    })
+}
+
+/// The engine's search answers from its opening book up to move 15, even with `BookMode` off,
+/// and then reports no score. A later move number makes it really search; the position is the same.
+fn past_book(fen: &str) -> String {
+    let mut fields: Vec<&str> = fen.split_whitespace().collect();
+    if let Some(number) = fields.get_mut(5) {
+        *number = "40";
+    }
+    fields.join(" ")
+}
+
+fn verdict(is_best: bool, win_loss: f64) -> &'static str {
+    match win_loss {
+        _ if is_best => "Best move",
+        l if l >= 30.0 => "Blunder",
+        l if l >= 20.0 => "Mistake",
+        l if l >= 10.0 => "Inaccuracy",
+        l if l >= 3.0 => "Good move",
+        _ => "Excellent move",
+    }
+}
+
+async fn feedback(
+    State(state): State<AppState>,
+    Json(request): Json<FeedbackRequest>,
+) -> Result<Json<FeedbackResponse>, (StatusCode, String)> {
+    // Both FENs go into a UCI command, so a line break must not get through.
+    let bad_fen = |f: &str| f.len() > 256 || !f.contains(' ') || f.chars().any(char::is_control);
+    if bad_fen(&request.fen) || bad_fen(&request.fen_after) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid FEN input".into()));
+    }
+    let engine_error = |e: anyhow::Error| (StatusCode::BAD_GATEWAY, format!("Feedback engine error: {e:#}"));
+    let no_score = || (StatusCode::BAD_GATEWAY, "Feedback engine reported no score".to_string());
+
+    let mut coach = state.coach.lock().await;
+    let mut search = Vec::new();
+    for fen in [&request.fen, &request.fen_after] {
+        search.push(
+            coach
+                .best_move(&past_book(fen), COACH_MOVETIME_MS, COACH_HASH_MB, None, None, false, true)
+                .await
+                .map_err(engine_error)?,
+        );
+    }
+
+    let before = win_chance(&search[0].raw).ok_or_else(no_score)?;
+    // The second score is from the opponent's point of view.
+    let after = 100.0 - win_chance(&search[1].raw).ok_or_else(no_score)?;
+    let best_move = search[0].bestmove.clone().ok_or_else(no_score)?;
+    let is_best = best_move == request.played;
+    let win_loss = if is_best { 0.0 } else { (before - after).max(0.0) };
+
+    Ok(Json(FeedbackResponse { verdict: verdict(is_best, win_loss), best_move, win_loss }))
 }
 
 async fn engine_move(
@@ -806,7 +902,11 @@ async fn main() -> Result<()> {
         }
     }
 
+    let mut coach = UciProcess::start(&engine_path).await?;
+    coach.send("setoption name Threads value 1").await?;
+
     let state = AppState {
+        coach: Arc::new(Mutex::new(coach)),
         nnue: Arc::new(process.nnue_net.clone()),
         engine_name: Arc::new(process.id_name.clone()),
         supports_difficulty: process.supports_difficulty,
@@ -827,6 +927,7 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/api/health", get(health))
+        .route("/api/feedback", post(feedback))
         .route("/api/difficulties", get(difficulties))
         .route("/api/benchmarks/latest", get(latest_benchmark))
         .route("/api/engine/move", post(engine_move))
