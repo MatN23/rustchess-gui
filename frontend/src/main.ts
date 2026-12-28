@@ -112,7 +112,6 @@ root.innerHTML = `
           <input type="checkbox" id="feedback-on" checked />
           Move feedback
         </label>
-        <div id="feedback" class="feedback" aria-live="polite"></div>
 
         <div class="difficulty-row">
           <small id="difficulty-note"></small>
@@ -657,14 +656,19 @@ const board = Chessground(boardElement, {
 
 function render() {
   const history = game.history();
+  const symbol = (ply: number) => {
+    const mark = feedbackOn() ? marks[ply] : undefined;
+    if (!mark) return "";
+    return ` <svg width="16" height="16" viewBox="0 0 100 100" style="vertical-align:-3px" role="img" aria-label="${mark.verdict}"><title>${mark.verdict}</title>${disc(mark.verdict)}</svg>`;
+  };
   const rows: string[] = [];
 
   for (let i = 0; i < history.length; i += 2) {
     rows.push(`
       <div class="move-row">
         <span>${Math.floor(i / 2) + 1}.</span>
-        <b>${history[i]}</b>
-        <b>${history[i + 1] ?? ""}</b>
+        <b>${history[i]}${symbol(i)}</b>
+        <b>${history[i + 1] ?? ""}${symbol(i + 1)}</b>
       </div>
     `);
   }
@@ -737,28 +741,87 @@ function render() {
       showDests: true
     }
   });
+
+  drawBadge();
 }
 
 // ---- Move feedback -----------------------------------------------------------------------
 // A second small engine in the backend rates each human move. It never delays the opponent.
+const label = (text: string) =>
+  `<text x="50" y="68" text-anchor="middle" font-family="system-ui,sans-serif" font-size="52" font-weight="900" fill="#fff">${text}</text>`;
+
+/** Colour and white artwork for each rating, drawn on a 100 x 100 disc. */
+const ICONS: Record<string, [string, string]> = {
+  "Brilliant": ["#14a39a", label("!!")],
+  "Best move": ["#5a9e3d", `<path fill="#fff" d="M50 18l9.4 20.6 22.5 2.6-16.7 15.3 4.5 22.2L50 67.500 30.3 78.7l4.5-22.2-16.7-15.300 22.500-2.600z"/>`],
+  "Excellent move": ["#4a8fc4", label("!")],
+  "Good move": ["#6f9472", `<path fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" d="M28 52l15 15 30-33"/>`],
+  "Inaccuracy": ["#d3a51f", label("?!")],
+  "Mistake": ["#de7a22", label("?")],
+  "Blunder": ["#c9382e", label("??")]
+};
+
+const disc = (verdict: string) =>
+  `<circle cx="50" cy="50" r="46" fill="${ICONS[verdict][0]}" stroke="#fff" stroke-width="6"/>${ICONS[verdict][1]}`;
+
+interface Mark { verdict: string; square: Square; color: "w" | "b" }
+let marks: Mark[] = []; // indexed by ply
 let feedbackGeneration = 0;
 
-function clearFeedback() {
+const feedbackOn = () => ($("feedback-on") as HTMLInputElement).checked;
+
+/** Forgets ratings from `fromPly` on, and drops any answer still on its way. */
+function clearFeedback(fromPly = 0) {
   feedbackGeneration++;
-  $("feedback").textContent = "";
+  marks.length = Math.min(marks.length, fromPly);
 }
 
-async function requestFeedback(fen: string, fenAfter: string, uci: string, san: string) {
-  clearFeedback();
-  if (!($("feedback-on") as HTMLInputElement).checked) return;
-  if (game.isCheckmate()) {
-    $("feedback").textContent = `${san}: checkmate!`;
+/** The badge on the board belongs to the last rated move, while that piece is still there. */
+function drawBadge() {
+  const mark = marks[marks.length - 1];
+  if (!mark || !feedbackOn() || game.get(mark.square)?.color !== mark.color) {
+    board.setAutoShapes([]);
     return;
   }
-  if (game.isGameOver()) return;
+  board.setAutoShapes([{
+    orig: mark.square,
+    customSvg: {
+      // A tint over the square, then the icon in its top-right corner.
+      html: `<rect width="100" height="100" fill="${ICONS[mark.verdict][0]}" opacity="0.35"/>`
+        + `<svg x="56" y="0" width="44" height="44" viewBox="0 0 100 100">${disc(mark.verdict)}</svg>`
+    }
+  }]);
+}
+
+const VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
+
+/** Material the side to move can win by trading on `square` (it may also decline). */
+function exchange(position: Chess, square: Square): number {
+  const captures = position.moves({ verbose: true })
+    .filter(m => m.to === square && m.captured)
+    .sort((a, b) => VALUES[a.piece] - VALUES[b.piece]);
+  const capture = captures[0];
+  if (!capture) return 0;
+  const next = new Chess(position.fen());
+  next.move(capture);
+  return Math.max(0, VALUES[capture.captured!] - exchange(next, square));
+}
+
+/** True when the move offers at least two pawns' worth of material with a piece. */
+function isSacrifice(fen: string, uci: string): boolean {
+  const position = new Chess(fen);
+  const move = position.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
+  if (move.piece === "p" || move.piece === "k") return false;
+  const gained = move.captured ? VALUES[move.captured] : 0;
+  return exchange(position, move.to) - gained >= 2;
+}
+
+async function requestFeedback(fen: string, fenAfter: string, uci: string, square: Square) {
+  if (!feedbackOn() || game.isGameOver()) return;
 
   const generation = feedbackGeneration;
-  $("feedback").textContent = `${san}: checking…`;
+  const ply = game.history().length - 1;
+  const color = fen.split(" ")[1] as "w" | "b";
 
   try {
     const response = await fetch(`${API}/api/feedback`, {
@@ -768,23 +831,20 @@ async function requestFeedback(fen: string, fenAfter: string, uci: string, san: 
     });
     if (!response.ok) throw new Error(await response.text());
 
-    const result = await response.json() as { verdict: string; best_move: string };
-    if (generation !== feedbackGeneration) return;
+    const result = await response.json() as {
+      verdict: string; win_loss: number; win_before: number; win_after: number;
+    };
+    // Brilliant: a strong, sound sacrifice in a game that was not already won.
+    if (result.win_loss < 3 && result.win_before < 90 && result.win_after >= 45
+        && result.win_before - result.win_after < 5 && isSacrifice(fen, uci)) {
+      result.verdict = "Brilliant";
+    }
+    if (generation !== feedbackGeneration || !ICONS[result.verdict]) return;
 
-    let text = `${san}: ${result.verdict}`;
-    if (result.verdict !== "Best move" && result.verdict !== "Excellent move") {
-      const best = new Chess(fen).move({
-        from: result.best_move.slice(0, 2),
-        to: result.best_move.slice(2, 4),
-        promotion: result.best_move[4]
-      });
-      text += `. Engine preferred ${best.san}.`;
-    }
-    $("feedback").textContent = text;
-  } catch {
-    if (generation === feedbackGeneration) {
-      $("feedback").textContent = "Feedback unavailable.";
-    }
+    marks[ply] = { verdict: result.verdict, square, color };
+    render();
+  } catch (error) {
+    console.warn("Move feedback unavailable:", error);
   }
 }
 
@@ -829,7 +889,7 @@ async function onHumanMove(from: string, to: string) {
 
     render();
     scheduleContinuousAnalysis();
-    void requestFeedback(fenBefore, game.fen(), move.from + move.to + (move.promotion ?? ""), move.san);
+    void requestFeedback(fenBefore, game.fen(), move.from + move.to + (move.promotion ?? ""), move.to);
 
     if (!game.isGameOver()) {
       await engineTurn();
@@ -1064,7 +1124,7 @@ function startGame() {
   }
 }
 
-$("feedback-on").addEventListener("change", clearFeedback);
+$("feedback-on").addEventListener("change", render);
 
 // New game.
 $("new").addEventListener("click", () => {
@@ -1078,7 +1138,6 @@ $("undo").addEventListener("click", () => {
   }
 
   game.undo();
-  clearFeedback();
 
   if (
     game.history().length &&
@@ -1088,6 +1147,7 @@ $("undo").addEventListener("click", () => {
   }
 
   lastMove = undefined;
+  clearFeedback(game.history().length);
 
   render();
   scheduleContinuousAnalysis();

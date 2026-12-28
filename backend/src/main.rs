@@ -678,6 +678,9 @@ struct FeedbackResponse {
     best_move: String,
     /// Drop in the mover's winning chances, in percentage points.
     win_loss: f64,
+    /// The mover's winning chances before and after the move (0-100).
+    win_before: f64,
+    win_after: f64,
 }
 
 /// Winning chance (0-100) for the side to move, from the last score the engine reported.
@@ -747,7 +750,7 @@ async fn feedback(
     let is_best = best_move == request.played;
     let win_loss = if is_best { 0.0 } else { (before - after).max(0.0) };
 
-    Ok(Json(FeedbackResponse { verdict: verdict(is_best, win_loss), best_move, win_loss }))
+    Ok(Json(FeedbackResponse { verdict: verdict(is_best, win_loss), best_move, win_loss, win_before: before, win_after: after }))
 }
 
 async fn engine_move(
